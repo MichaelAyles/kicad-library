@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWorkosClient, type WorkosUser } from "../../worker/workos";
 import {
+  botUserIds,
   createBody,
   emptyState,
   importWorkosUsers,
@@ -184,6 +185,54 @@ describe("importWorkosUsers", () => {
     expect(fake.users.find((u) => u.id === "user_g")!.external_id).toBe("someone-else");
     expect(fake.calls.some((c) => c.method === "POST")).toBe(false);
     expect(lines.join("\n")).toContain("g***@example.com");
+  });
+
+  it("links by email only when the address is verified on both sides", async () => {
+    const base = { first_name: null, last_name: null, profile_picture_url: null, external_id: null };
+    const users: SupabaseAuthUser[] = [
+      // WorkOS side unverified (someone registered the address first)
+      { id: "44444444-4444-4444-8444-444444444444", email: "w@example.com", email_confirmed_at: "2025-01-01T00:00:00Z", identities: [{ provider: "email" }], encrypted_password: HASH },
+      // Supabase side unverified
+      { id: "55555555-5555-4555-8555-555555555555", email: "s@example.com", email_confirmed_at: null, identities: [{ provider: "email" }], encrypted_password: HASH },
+    ];
+    const fake = fakeWorkos([
+      { ...base, id: "user_w", email: "w@example.com", email_verified: false },
+      { ...base, id: "user_s", email: "s@example.com", email_verified: true },
+    ]);
+    vi.stubGlobal("fetch", fake.fetchMock);
+    const summary = await importWorkosUsers({
+      users,
+      client: createWorkosClient(API_KEY),
+      execute: true,
+      state: emptyState(),
+    });
+    expect(summary.counts.linked).toBe(0);
+    expect(summary.conflicts.sort()).toEqual(users.map((u) => u.id).sort());
+    expect(fake.calls.some((c) => c.method === "PUT" || c.method === "POST")).toBe(false);
+    expect(fake.users.every((u) => u.external_id === null)).toBe(true);
+  });
+
+  it("skips the importer bot account", async () => {
+    const BOT = "66666666-6666-4666-8666-666666666666";
+    const NO_LOGIN = "77777777-7777-4777-8777-777777777777";
+    const users: SupabaseAuthUser[] = [
+      { id: BOT, email: "bot@circuitsnips.com", email_confirmed_at: "2025-01-01T00:00:00Z", identities: [{ provider: "email" }] },
+      { id: NO_LOGIN, email: "x@circuitsnips.com", email_confirmed_at: "2025-01-01T00:00:00Z", identities: [] },
+    ];
+    const skipIds = botUserIds([{ id: BOT.toUpperCase(), username: "circuitsnips-importer" }, { id: "x", username: "alice" }]);
+    expect([...skipIds]).toEqual([BOT]);
+    const fake = fakeWorkos();
+    vi.stubGlobal("fetch", fake.fetchMock);
+    const summary = await importWorkosUsers({
+      users,
+      client: createWorkosClient(API_KEY),
+      execute: true,
+      state: emptyState(),
+      skipIds,
+    });
+    expect(summary.skipped.sort()).toEqual([BOT, NO_LOGIN]);
+    expect(fake.calls).toEqual([]);
+    expect(botUserIds(null, [" ABC ", undefined])).toEqual(new Set(["abc"]));
   });
 
   it("never logs the API key, password hashes or full emails", async () => {

@@ -5,7 +5,14 @@
  *
  * Usage:
  *   npx tsx scripts/migrate/import-workos-users.ts --users <auth_users.json>
- *     [--state <file>] [--concurrency 4] [--execute]
+ *     [--state <file>] [--concurrency 4] [--profiles <profiles.json>]
+ *     [--skip-id <uuid>] [--execute]
+ *
+ * The importer bot is skipped: BOT_USER_ID (env), --skip-id, and any profile
+ * named circuitsnips-importer in profiles.json (default: next to the users
+ * file). An existing WorkOS user with the same email is linked only if the
+ * address is verified in both WorkOS and Supabase; otherwise it's reported
+ * as a conflict for manual review.
  *
  * Dry run by default: nothing is written to WorkOS. With WORKOS_API_KEY set,
  * the dry run also looks users up (read-only) to report what already exists;
@@ -29,6 +36,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createWorkosClient } from "../../worker/workos";
 import {
+  botUserIds,
   emptyState,
   importWorkosUsers,
   retryingFetch,
@@ -47,6 +55,9 @@ function fail(message: string): never {
 }
 
 const USERS = option("--users") ?? fail("Pass --users <auth_users.json>");
+// Bot accounts to skip: BOT_USER_ID, --skip-id <uuid>, and any profile named
+// circuitsnips-importer in profiles.json next to the users file
+const PROFILES = option("--profiles") ?? join(dirname(USERS), "profiles.json");
 const EXECUTE = process.argv.includes("--execute");
 const STATE = option("--state") ?? join(dirname(USERS), "workos-import-state.json");
 const CONCURRENCY = Math.max(1, Math.min(8, Number(option("--concurrency") ?? 4) || 4));
@@ -61,6 +72,11 @@ const state: ImportState = existsSync(STATE)
   ? (JSON.parse(readFileSync(STATE, "utf8")) as ImportState)
   : emptyState();
 if (state.version !== 1 || typeof state.users !== "object") fail(`${STATE} is not a state file`);
+
+const profiles = existsSync(PROFILES)
+  ? (JSON.parse(readFileSync(PROFILES, "utf8")) as { id?: unknown; username?: unknown }[])
+  : null;
+const skipIds = botUserIds(profiles, [process.env.BOT_USER_ID, option("--skip-id")]);
 
 function saveState(s: ImportState) {
   // Write-then-rename so an interrupted run never leaves a torn file
@@ -84,6 +100,7 @@ importWorkosUsers({
   saveState: EXECUTE ? saveState : undefined,
   log: (line) => console.log(line),
   concurrency: CONCURRENCY,
+  skipIds,
 })
   .then((summary) => {
     console.log("\nSummary");

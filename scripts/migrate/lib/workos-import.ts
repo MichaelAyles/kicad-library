@@ -6,12 +6,20 @@
  * Per user, in order:
  *   1. a WorkOS user with external_id = the Supabase id exists -> done
  *   2. a WorkOS user with the same email exists:
- *        external_id empty -> set it (link)
+ *        external_id empty, and the email verified on BOTH sides (WorkOS
+ *        email_verified and Supabase email_confirmed_at) -> set it (link)
+ *        external_id empty but either side unverified -> conflict, left
+ *        alone for manual review (linking would hand the account to
+ *        whoever registered that address)
  *        external_id different -> conflict, reported, left alone
  *   3. otherwise create it: external_id, email, email_verified, names, and the
  *      bcrypt password hash when Supabase had one. Users who only ever signed
  *      in with GitHub get no password; their GitHub sign-in through AuthKit
  *      links to this user by verified email.
+ *
+ * The importer bot account (BOT_USER_ID, a profile named
+ * circuitsnips-importer, or a user with no sign-in identities and no
+ * password) is skipped: it never signs in, so it gets no WorkOS account.
  *
  * Only users/ endpoints are called (no invitations, verification or magic
  * auth), so no email is ever sent. Logs carry Supabase ids and masked emails,
@@ -39,7 +47,7 @@ export type Outcome =
   | "would-link"
   | "would-create"
   | "conflict" // same email, different external_id
-  | "skipped" // no email, or an unreadable record
+  | "skipped" // no email, the bot account, or an unreadable record
   | "failed";
 
 export interface ImportState {
@@ -62,6 +70,8 @@ export interface ImportOptions {
   saveState?: (state: ImportState) => void;
   log?: (line: string) => void;
   concurrency?: number;
+  /** Supabase ids never to import (the importer bot: BOT_USER_ID, ...). */
+  skipIds?: Iterable<string>;
 }
 
 export interface ImportSummary {
@@ -133,8 +143,50 @@ async function pool<T>(items: T[], limit: number, run: (item: T) => Promise<void
   await Promise.all(workers);
 }
 
+/** Username of the importer bot profile. */
+export const BOT_USERNAME = "circuitsnips-importer";
+
+/**
+ * Ids of profiles that are bots (username circuitsnips-importer), from the
+ * exported profiles.json, plus any given explicitly (BOT_USER_ID).
+ */
+export function botUserIds(
+  profiles: { id?: unknown; username?: unknown }[] | null,
+  extra: (string | undefined | null)[] = [],
+): Set<string> {
+  const ids = new Set<string>();
+  for (const p of profiles ?? []) {
+    if (typeof p?.id === "string" && p.username === BOT_USERNAME) ids.add(p.id.toLowerCase());
+  }
+  for (const id of extra) if (id?.trim()) ids.add(id.trim().toLowerCase());
+  return ids;
+}
+
+/**
+ * Why a user is not a person who signs in, or null. An explicit empty
+ * identities list with no password means no way to sign in at all (an
+ * account created through the admin API); a missing list (older exports)
+ * says nothing.
+ */
+export function botReason(user: SupabaseAuthUser, skipIds: Set<string>): string | null {
+  if (skipIds.has(user.id.toLowerCase())) return "importer bot account";
+  const meta = user.user_metadata ?? user.raw_user_meta_data ?? {};
+  if (meta.username === BOT_USERNAME || meta.user_name === BOT_USERNAME) {
+    return "importer bot account";
+  }
+  if (
+    Array.isArray(user.identities) &&
+    user.identities.length === 0 &&
+    !isBcryptHash(user.encrypted_password)
+  ) {
+    return "no sign-in identities or password";
+  }
+  return null;
+}
+
 export async function importWorkosUsers(options: ImportOptions): Promise<ImportSummary> {
   const { users, client, execute, state } = options;
+  const skipIds = new Set([...(options.skipIds ?? [])].map((id) => id.toLowerCase()));
   const log = options.log ?? (() => {});
   if (execute && !client) throw new Error("--execute needs a WorkOS client");
 
@@ -179,6 +231,11 @@ export async function importWorkosUsers(options: ImportOptions): Promise<ImportS
       summary.alreadyDone++;
       return;
     }
+    const bot = botReason({ ...user, id: uid }, skipIds);
+    if (bot) {
+      record(uid, "skipped", bot);
+      return;
+    }
     const email = typeof user.email === "string" ? user.email.trim().toLowerCase() : "";
     if (!email || !email.includes("@")) {
       record(uid, "skipped", "no email");
@@ -207,6 +264,17 @@ export async function importWorkosUsers(options: ImportOptions): Promise<ImportS
       if (byEmail) {
         if (byEmail.external_id && byEmail.external_id.toLowerCase() !== uid) {
           record(uid, "conflict", `${maskEmail(email)} belongs to ${byEmail.id} with another external_id`);
+          return;
+        }
+        // Only link when both sides proved they own the address
+        const supabaseVerified = Boolean(user.email_confirmed_at ?? user.confirmed_at);
+        if (!byEmail.email_verified || !supabaseVerified) {
+          record(
+            uid,
+            "conflict",
+            `${maskEmail(email)} matches ${byEmail.id}, but the email is unverified ` +
+              `(${byEmail.email_verified ? "" : "WorkOS"}${!byEmail.email_verified && !supabaseVerified ? " and " : ""}${supabaseVerified ? "" : "Supabase"}); not linked`,
+          );
           return;
         }
         if (!execute) {
