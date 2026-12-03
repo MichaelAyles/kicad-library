@@ -6,6 +6,7 @@ import { Hono, type Context } from "hono";
 import type { AppEnv } from "../env";
 import { getRequestUser } from "../auth";
 import { isUniqueViolation } from "../db";
+import { isReservedUsername } from "../identity";
 
 type Ctx = Context<AppEnv>;
 
@@ -108,6 +109,15 @@ profileRoutes.put("/api/me/profile", async (c) => {
       },
       400,
     );
+  }
+  if (isReservedUsername(username)) {
+    // Keeping a name you already have is fine (e.g. accounts from before)
+    const current = await c.env.DB.prepare("SELECT username FROM profiles WHERE id = ?")
+      .bind(user.id)
+      .first<{ username: string }>();
+    if (current?.username !== username) {
+      return c.json({ error: "That username is reserved" }, 400);
+    }
   }
   const text = (value: unknown, max: number) =>
     typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null;

@@ -24,6 +24,38 @@ const MAX_USERNAME = 30;
  * [A-Za-z0-9_-] removed, cut to 30; `user_<first 8 hex of id>` when fewer
  * than 3 characters remain.
  */
+/** Names nobody may take (compared case-insensitively). */
+const RESERVED_USERNAMES = new Set([
+  "admin",
+  "administrator",
+  "anonymous",
+  "api",
+  "bot",
+  "deleted",
+  "help",
+  "importer",
+  "me",
+  "mod",
+  "moderator",
+  "null",
+  "root",
+  "settings",
+  "staff",
+  "support",
+  "system",
+  "undefined",
+  "workos",
+]);
+
+/**
+ * Whether a username is reserved for the site: the names above and anything
+ * starting with "circuitsnips" (e.g. the importer bot, circuitsnips-importer).
+ */
+export function isReservedUsername(username: string): boolean {
+  const name = username.toLowerCase();
+  return RESERVED_USERNAMES.has(name) || name.startsWith("circuitsnips");
+}
+
 export function baseUsername(hint: string | null | undefined, id: string): string {
   const base = (hint ?? "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, MAX_USERNAME);
   return base.length >= 3 ? base : `user_${id.replace(/-/g, "").slice(0, 8)}`;
@@ -56,9 +88,11 @@ export async function ensureProfile(
     .first<{ id: string; username: string }>();
   if (existing) return existing;
 
-  const base = baseUsername(usernameHint, id);
+  let base = baseUsername(usernameHint, id);
+  if (base.toLowerCase().startsWith("circuitsnips")) base = baseUsername(null, id);
   for (let attempt = 0; attempt < 30; attempt++) {
     const candidate = usernameCandidate(base, attempt);
+    if (isReservedUsername(candidate)) continue;
     const taken = await db
       .prepare("SELECT 1 FROM profiles WHERE username = ?")
       .bind(candidate)

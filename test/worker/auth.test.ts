@@ -11,7 +11,12 @@ import {
   sha256Hex,
   touchSession,
 } from "../../worker/session";
-import { baseUsername, linkWorkosUser, usernameCandidate } from "../../worker/identity";
+import {
+  baseUsername,
+  isReservedUsername,
+  linkWorkosUser,
+  usernameCandidate,
+} from "../../worker/identity";
 import type { WorkosUser } from "../../worker/workos";
 import {
   ADMIN,
@@ -291,6 +296,17 @@ describe("linkWorkosUser", () => {
     expect(baseUsername("john.smith", "x")).toBe("johnsmith");
     expect(usernameCandidate("x".repeat(30), 3)).toBe(`${"x".repeat(28)}_3`);
     expect(usernameCandidate("alice", 12)).toMatch(/^alice_[0-9a-f]{8}$/);
+  });
+
+  it("never gives a new user a reserved username", async () => {
+    const bot = await linkWorkosUser(env.DB, workosUser({ email: "circuitsnips-importer@example.com" }));
+    const admin = await linkWorkosUser(env.DB, workosUser({ id: "user_02", email: "admin@example.com" }));
+    const name = (id: string) =>
+      (env.DB.sqlite.prepare("SELECT username FROM profiles WHERE id = ?").get(id) as { username: string }).username;
+    expect(name(bot.profileId)).toMatch(/^user_[0-9a-f]{8}$/);
+    expect(name(admin.profileId)).toBe("admin_1");
+    expect(isReservedUsername("CircuitSnips-Importer")).toBe(true);
+    expect(isReservedUsername("alice")).toBe(false);
   });
 
   it("adds a suffix when the username is taken", async () => {

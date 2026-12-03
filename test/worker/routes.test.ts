@@ -553,6 +553,32 @@ describe("admin", () => {
     expect((await app.request(url("/circuit/x"), req("GET"), env)).status).toBe(410);
   });
 
+  it("finds the importer by BOT_USER_ID, never by username", async () => {
+    const BOT = "88888888-8888-4888-8888-888888888888";
+    addUser(env, BOT, "circuitsnips-importer");
+    addCircuit(env, { user_id: BOT, slug: "imported" });
+    addCircuit(env, { user_id: ALICE, slug: "alices" });
+    // Alice can't take over the importer's name
+    const rename = await app.request(
+      url("/api/me/profile"),
+      req("PUT", { username: "Circuitsnips-Importer" }, { cookie: alice }),
+      env,
+    );
+    expect(rename.status).toBe(400);
+    expect((await app.request(url("/api/me/profile"), req("PUT", { username: "admin" }, { cookie: alice }), env)).status).toBe(400);
+    expect((await app.request(url("/api/me/profile"), req("PUT", { username: "alice2" }, { cookie: alice }), env)).status).toBe(200);
+
+    // Without BOT_USER_ID the importer tools refuse
+    const none = await app.request(url("/api/admin/importer-circuits"), req("GET", undefined, { cookie: admin }), env);
+    expect(none.status).toBe(503);
+
+    env.BOT_USER_ID = BOT;
+    const list = await json(
+      await app.request(url("/api/admin/importer-circuits"), req("GET", undefined, { cookie: admin }), env),
+    );
+    expect(list.circuits.map((c: any) => c.slug)).toEqual(["imported"]);
+  });
+
   it("deletes users with everything they own, but not themselves", async () => {
     addCircuit(env, { user_id: BOB });
     const self = await app.request(
