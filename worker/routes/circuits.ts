@@ -58,41 +58,53 @@ function isSheetSize(value: unknown): value is SheetSize {
   return (SHEET_SIZE_VALUES as readonly unknown[]).includes(value);
 }
 
+type SchematicCircuit = {
+  id: string;
+  title: string;
+  sheet_size: string | null;
+  paper_size: string | null;
+  status: string;
+};
+
 /**
- * Build the KiCanvas-ready file from the original and upload it. The paper
- * size is the owner's choice, else the one the uploader's browser detected;
- * only circuits with neither (none created through the site) are parsed.
- * The URL is versioned so caches pick up a rebuilt file.
+ * Build the KiCanvas-ready file from the original and store it: in the
+ * public bucket for public circuits (returning its versioned URL), else in
+ * the private bucket (returning null, since nothing public may point at it).
+ * The paper size is the owner's choice, else the one the uploader's browser
+ * detected. The URL is versioned so caches pick up a rebuilt file.
  */
 export async function storeProcessedSchematic(
-  env: Pick<Env, "SCHEMATICS_BUCKET" | "R2_PUBLIC_URL">,
-  circuit: { id: string; title: string; sheet_size: string | null; paper_size: string | null },
+  env: Pick<Env, "SCHEMATICS_BUCKET" | "SOURCES_BUCKET" | "R2_PUBLIC_URL">,
+  circuit: SchematicCircuit,
   raw: string,
-): Promise<string> {
+): Promise<string | null> {
   const paper = isSheetSize(circuit.sheet_size)
     ? circuit.sheet_size
     : isSheetSize(circuit.paper_size)
       ? circuit.paper_size
       : null;
-  const url = await createCircuitStorage(env).uploadSchematic(
-    circuit.id,
-    processSchematicForR2({
-      circuitId: circuit.id,
-      rawSexpr: raw,
-      title: circuit.title,
-      sheetSizeOverride: paper,
-    }),
-  );
+  const processed = processSchematicForR2({
+    circuitId: circuit.id,
+    rawSexpr: raw,
+    title: circuit.title,
+    sheetSizeOverride: paper,
+  });
+  const storage = createCircuitStorage(env);
+  if (circuit.status !== "public") {
+    await storage.uploadPrivateSchematic(circuit.id, processed);
+    return null;
+  }
+  const url = await storage.uploadSchematic(circuit.id, processed);
   return `${url}?v=${Date.now()}`;
 }
 
 /**
  * Rebuild a circuit's processed schematic from its stored original and save
- * the new URL. Null when there is no original in R2.
+ * the new URL (NULL for non-public circuits). Null when there is no original.
  */
 export async function buildSchematicFromSource(
   env: Env,
-  circuit: { id: string; title: string; sheet_size: string | null; paper_size: string | null },
+  circuit: SchematicCircuit,
 ): Promise<string | null> {
   const source = await createCircuitStorage(env).getSource(circuit.id);
   if (!source) return null;
@@ -101,6 +113,57 @@ export async function buildSchematicFromSource(
     .bind(url, circuit.id)
     .run();
   return url;
+}
+
+/** The edge-cache key of a circuit's /api/schematic redirect. */
+export function schematicCacheKey(origin: string, slug: string): string {
+  return `${origin}/api/schematic/${slug}.kicad_sch`;
+}
+
+/**
+ * Drop a cached /api/schematic redirect. The Cache API is per data centre,
+ * so other locations may keep a stale redirect until it expires; it points
+ * at a public object that no longer exists, so it reveals nothing.
+ */
+export async function purgeSchematicCache(origin: string, slug: string): Promise<void> {
+  const cache = (globalThis as { caches?: { default?: Cache } }).caches?.default;
+  if (!cache) return;
+  try {
+    await cache.delete(new Request(schematicCacheKey(origin, slug), { method: "GET" }));
+  } catch (error) {
+    console.warn("Schematic cache purge failed:", error);
+  }
+}
+
+/**
+ * Make R2 match a circuit's status after it changed: a public circuit's
+ * processed schematic is in the public bucket, anything else's only in the
+ * private one, and schematic_r2_url is NULL unless public. Purges the cached
+ * /api/schematic redirect either way.
+ */
+export async function syncSchematicVisibility(
+  env: Env,
+  origin: string,
+  circuit: SchematicCircuit & { slug: string },
+): Promise<void> {
+  const storage = createCircuitStorage(env);
+  if (circuit.status === "public") {
+    // Back from the private bucket, or rebuilt from the original
+    const url = await storage.publishSchematic(circuit.id);
+    if (url) {
+      await env.DB.prepare("UPDATE circuits SET schematic_r2_url = ? WHERE id = ?")
+        .bind(`${url}?v=${Date.now()}`, circuit.id)
+        .run();
+    } else {
+      await buildSchematicFromSource(env, circuit);
+    }
+  } else {
+    await storage.hideSchematic(circuit.id);
+    await env.DB.prepare("UPDATE circuits SET schematic_r2_url = NULL WHERE id = ?")
+      .bind(circuit.id)
+      .run();
+  }
+  await purgeSchematicCache(origin, circuit.slug);
 }
 
 /** Read a circuit for the caller, applying the visibility rules. */
@@ -379,6 +442,7 @@ circuitRoutes.post("/api/circuits", async (c) => {
         title: input.title,
         sheet_size: input.sheet_size,
         paper_size: input.sheet_size ?? input.paper_size,
+        status: input.is_public ? "public" : "private",
       },
       input.raw_sexpr,
     );
@@ -574,16 +638,23 @@ circuitRoutes.put("/api/circuits/:id", async (c) => {
       .run();
 
     // The R2 schematic bakes in the sheet size and title, so rebuild it after a
-    // metadata edit. A failure here doesn't fail the save: the previous
-    // schematic keeps working.
+    // metadata edit, in the bucket its (new) status calls for. A failure to
+    // rebuild doesn't fail the save: the previous schematic keeps working.
     if (!isThumbnailOnlyUpdate) {
+      const next = {
+        id,
+        slug: circuit.slug,
+        title: updates.title as string,
+        sheet_size: (updates.sheet_size as string | null | undefined) ?? circuit.sheet_size,
+        paper_size: updates.paper_size as string | null,
+        status: updates.status as string,
+      };
+      if (next.status !== circuit.status) {
+        // Must succeed: a now-private schematic may not stay public
+        await syncSchematicVisibility(c.env, new URL(c.req.url).origin, next);
+      }
       try {
-        await buildSchematicFromSource(c.env, {
-          id,
-          title: updates.title as string,
-          sheet_size: (updates.sheet_size as string | null | undefined) ?? circuit.sheet_size,
-          paper_size: updates.paper_size as string | null,
-        });
+        await buildSchematicFromSource(c.env, next);
       } catch (regenError) {
         console.error("Failed to regenerate R2 schematic:", regenError);
       }

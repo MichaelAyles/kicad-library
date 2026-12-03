@@ -36,8 +36,8 @@ export function applyScript(files: string[], database = "circuitsnips"): string 
   );
 }
 
-/** Uploads sources/<id>.kicad_sch to R2 (sources/ prefix, not cached). */
-export function uploadSourcesScript(ids: string[], bucket = "circuitsnips"): string {
+/** Uploads sources/<id>.kicad_sch to the private R2 bucket (never public). */
+export function uploadSourcesScript(ids: string[], bucket = "circuitsnips-sources"): string {
   return (
     PREAMBLE(`Upload kept original schematics to R2 bucket ${checkName(bucket)}.`) +
     `echo "${ids.length} source(s)"\n` +

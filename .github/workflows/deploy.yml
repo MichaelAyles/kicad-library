@@ -9,6 +9,8 @@ name: Deploy
 #   CLOUDFLARE_API_TOKEN   an API token with these permissions:
 #                            Account > Workers Scripts: Edit   (deploy)
 #                            Account > D1: Read                (snapshot)
+#                            Account > Workers R2 Storage: Read
+#                                         (snapshot --sources, private bucket)
 #                            Zone > Workers Routes: Edit       (the www route)
 #                          (D1: Edit is not needed: migrations are applied
 #                          by hand, see docs/cloudflare-migration.md)

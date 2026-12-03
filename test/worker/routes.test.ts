@@ -119,7 +119,7 @@ describe("POST /api/circuits", () => {
     expect(row.schematic_r2_url).toMatch(
       new RegExp(`^https://pub.example.r2.dev/schematics/${id}.kicad_sch\\?v=\\d+$`),
     );
-    expect(env.bucket.objects.get(`sources/${id}.kicad_sch`)?.body).toBe(SNIPPET);
+    expect(env.privateBucket.objects.get(`sources/${id}.kicad_sch`)?.body).toBe(SNIPPET);
     const processed = env.bucket.objects.get(`schematics/${id}.kicad_sch`)?.body as string;
     expect(processed).toContain('(paper "A3")');
     expect(processed).toContain("(kicad_sch");
@@ -195,7 +195,7 @@ describe("reading circuits", () => {
 
   it("serves the original source only to those who may read it", async () => {
     const id = addCircuit(env, { user_id: ALICE, slug: "p", status: "private" });
-    env.bucket.objects.set(`sources/${id}.kicad_sch`, { body: SNIPPET });
+    env.privateBucket.objects.set(`sources/${id}.kicad_sch`, { body: SNIPPET });
     const get = (cookie?: string) =>
       app.request(url(`/api/circuits/${id}/source`), req("GET", undefined, { cookie }), env);
     expect((await get(bob)).status).toBe(404);
@@ -220,7 +220,7 @@ describe("delisted circuits", () => {
   let id: string;
   beforeEach(() => {
     id = addCircuit(env, { user_id: ALICE, slug: "old-scrape", status: "delisted" });
-    env.bucket.objects.set(`sources/${id}.kicad_sch`, { body: SNIPPET });
+    env.privateBucket.objects.set(`sources/${id}.kicad_sch`, { body: SNIPPET });
   });
 
   it("answer 410 on the page, the API, the source and the schematic route", async () => {
@@ -282,7 +282,7 @@ describe("editing and deleting", () => {
 
   it("lets only the owner edit, and rebuilds the R2 schematic", async () => {
     const id = addCircuit(env, { user_id: ALICE, slug: "mine" });
-    env.bucket.objects.set(`sources/${id}.kicad_sch`, { body: SNIPPET });
+    env.privateBucket.objects.set(`sources/${id}.kicad_sch`, { body: SNIPPET });
 
     const other = await app.request(url(`/api/circuits/${id}`), req("PUT", edit, { cookie: bob }), env);
     expect(other.status).toBe(403);
@@ -291,8 +291,11 @@ describe("editing and deleting", () => {
     expect(res.status).toBe(200);
     const row = env.DB.sqlite.prepare("SELECT * FROM circuits WHERE id = ?").get(id) as any;
     expect(row).toMatchObject({ title: "Renamed", status: "private", sheet_size: "A2", paper_size: "A2" });
-    expect(env.bucket.objects.get(`schematics/${id}.kicad_sch`)?.body).toContain('(paper "A2")');
-    expect(env.bucket.objects.get(`schematics/${id}.kicad_sch`)?.body).toContain('"Renamed"');
+    // Now private: the rebuilt file is only in the private bucket
+    expect(env.bucket.objects.has(`schematics/${id}.kicad_sch`)).toBe(false);
+    expect(env.privateBucket.objects.get(`schematics/${id}.kicad_sch`)?.body).toContain('(paper "A2")');
+    expect(env.privateBucket.objects.get(`schematics/${id}.kicad_sch`)?.body).toContain('"Renamed"');
+    expect(row.schematic_r2_url).toBeNull();
   });
 
   it("refuses thumbnails outside the circuit's own R2 folder", async () => {
@@ -314,7 +317,7 @@ describe("editing and deleting", () => {
 
   it("deletes with R2 cleanup, owner only", async () => {
     const id = addCircuit(env, { user_id: ALICE });
-    env.bucket.objects.set(`sources/${id}.kicad_sch`, { body: SNIPPET });
+    env.privateBucket.objects.set(`sources/${id}.kicad_sch`, { body: SNIPPET });
     env.bucket.objects.set(`thumbnails/${id}/v1-light.png`, { body: "png" });
 
     expect(
@@ -323,6 +326,7 @@ describe("editing and deleting", () => {
     const res = await app.request(url(`/api/circuits/${id}`), req("DELETE", undefined, { cookie: alice }), env);
     expect(res.status).toBe(200);
     expect(env.bucket.objects.size).toBe(0);
+    expect(env.privateBucket.objects.size).toBe(0);
   });
 });
 
@@ -565,5 +569,111 @@ describe("admin", () => {
     expect(await json(res)).toMatchObject({ deletedUser: { username: "bob", circuitCount: 1 } });
     expect(env.DB.sqlite.prepare("SELECT count(*) AS n FROM circuits").get()).toEqual({ n: 0 });
     expect(env.DB.sqlite.prepare("SELECT count(*) AS n FROM sessions WHERE user_id = ?").get(BOB)).toEqual({ n: 0 });
+  });
+});
+
+describe("schematic visibility", () => {
+  /** A Workers-style Cache over a Map, installed as caches.default. */
+  function installCache() {
+    const store = new Map<string, Response>();
+    const cache = {
+      match: vi.fn(async (req: Request) => store.get(req.url)?.clone()),
+      put: vi.fn(async (req: Request, res: Response) => void store.set(req.url, res)),
+      delete: vi.fn(async (req: Request) => store.delete(req.url)),
+    };
+    vi.stubGlobal("caches", { default: cache });
+    return { store, cache };
+  }
+  afterEach(() => vi.unstubAllGlobals());
+
+  const schematicKey = (id: string) => `schematics/${id}.kicad_sch`;
+  const text = (body: string | Uint8Array | undefined) =>
+    typeof body === "string" || body === undefined ? body : new TextDecoder().decode(body);
+  const row = (id: string) =>
+    env.DB.sqlite
+      .prepare("SELECT status, schematic_r2_url FROM circuits WHERE id = ?")
+      .get(id) as { status: string; schematic_r2_url: string | null };
+
+  function publicCircuit(slug: string) {
+    const id = addCircuit(env, { user_id: ALICE, slug });
+    env.bucket.objects.set(schematicKey(id), { body: "processed" });
+    env.privateBucket.objects.set(`sources/${id}.kicad_sch`, { body: SNIPPET });
+    env.DB.sqlite
+      .prepare("UPDATE circuits SET schematic_r2_url = ? WHERE id = ?")
+      .run(`https://pub.example.r2.dev/${schematicKey(id)}?v=1`, id);
+    return id;
+  }
+
+  it("delisting takes the schematic out of the public bucket and the edge cache", async () => {
+    const { store } = installCache();
+    const id = publicCircuit("pub");
+
+    // A cached redirect, as a visitor's request would have left it
+    const first = await app.request(url("/api/schematic/pub.kicad_sch"), req("GET"), env);
+    expect(first.status).toBe(302);
+    expect(store.has(`${url("/api/schematic/pub.kicad_sch")}`)).toBe(true);
+
+    const res = await app.request(
+      url(`/api/admin/circuits/${id}/status`),
+      req("POST", { status: "delisted" }, { cookie: admin }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(env.bucket.objects.has(schematicKey(id))).toBe(false);
+    expect(text(env.privateBucket.objects.get(schematicKey(id))?.body)).toBe("processed");
+    expect(row(id).schematic_r2_url).toBeNull();
+    expect(store.has(url("/api/schematic/pub.kicad_sch"))).toBe(false);
+    expect((await app.request(url("/api/schematic/pub.kicad_sch"), req("GET"), env)).status).toBe(410);
+
+    // Relisting puts it back
+    await app.request(
+      url(`/api/admin/circuits/${id}/status`),
+      req("POST", { status: "public" }, { cookie: admin }),
+      env,
+    );
+    expect(text(env.bucket.objects.get(schematicKey(id))?.body)).toBe("processed");
+    expect(env.privateBucket.objects.has(schematicKey(id))).toBe(false);
+    expect(row(id).schematic_r2_url).toMatch(/^https:\/\/pub\.example\.r2\.dev\/schematics\//);
+  });
+
+  it("an owner making a circuit private hides its schematic; public again restores it", async () => {
+    const id = publicCircuit("mine");
+    const body = { title: "Mine", description: "d", tags: ["x"], license: "MIT" };
+    await app.request(url(`/api/circuits/${id}`), req("PUT", { ...body, is_public: false }, { cookie: alice }), env);
+    expect(row(id)).toEqual({ status: "private", schematic_r2_url: null });
+    expect(env.bucket.objects.has(schematicKey(id))).toBe(false);
+    expect(text(env.privateBucket.objects.get(schematicKey(id))?.body)).toContain('"Mine"');
+
+    await app.request(url(`/api/circuits/${id}`), req("PUT", { ...body, is_public: true }, { cookie: alice }), env);
+    expect(row(id).status).toBe("public");
+    expect(row(id).schematic_r2_url).not.toBeNull();
+    expect(text(env.bucket.objects.get(schematicKey(id))?.body)).toContain('"Mine"');
+    expect(env.privateBucket.objects.has(schematicKey(id))).toBe(false);
+  });
+
+  it("private uploads never touch the public bucket, and their responses aren't edge-cached", async () => {
+    const { store } = installCache();
+    const res = await app.request(
+      url("/api/circuits"),
+      req("POST", createBody({ is_public: false }), { cookie: alice }),
+      env,
+    );
+    const { id, slug } = await json(res);
+    expect(env.bucket.put).not.toHaveBeenCalled();
+    expect(env.privateBucket.objects.has(`sources/${id}.kicad_sch`)).toBe(true);
+    expect(env.privateBucket.objects.has(schematicKey(id))).toBe(true);
+    expect(row(id).schematic_r2_url).toBeNull();
+
+    const sheet = await app.request(url(`/api/schematic/${slug}.kicad_sch`), req("GET"), env);
+    expect(sheet.status).toBe(200);
+    expect(sheet.headers.get("Cache-Control")).not.toMatch(/s-maxage/);
+    expect(store.size).toBe(0);
+  });
+
+  it("serves sources from the private bucket only", async () => {
+    const id = publicCircuit("src");
+    env.bucket.objects.set(`sources/${id}.kicad_sch`, { body: "stale public copy" });
+    const res = await app.request(url(`/api/circuits/${id}/source`), req("GET"), env);
+    expect(await res.text()).toBe(SNIPPET);
   });
 });

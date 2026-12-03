@@ -115,15 +115,18 @@ export function createR2(options: {
   bucket: string;
   target: WranglerTarget;
   run: WranglerRunner;
-  /** Public bucket URL, used for existence checks against remote R2. */
-  publicUrl: string;
+  /**
+   * Public bucket URL, used for cheap existence checks against remote R2.
+   * Leave unset for a private bucket: checks then use `wrangler r2 object get`.
+   */
+  publicUrl?: string;
   fetch?: typeof fetch;
 }) {
   const { bucket, target, run, publicUrl } = options;
   const doFetch = options.fetch ?? fetch;
   return {
     async exists(key: string): Promise<boolean> {
-      if (target.mode === "local") {
+      if (target.mode === "local" || !publicUrl) {
         const dir = mkdtempSync(join(tmpdir(), "r2-get-"));
         try {
           run(["r2", "object", "get", `${bucket}/${key}`, ...targetArgs(target), "--file", join(dir, "body")]);

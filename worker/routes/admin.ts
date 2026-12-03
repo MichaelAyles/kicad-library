@@ -14,14 +14,19 @@ import { transformToCircuit } from "../../src/lib/batch-import/transformer";
 import { generateUniqueSlug } from "../../src/lib/batch-import/slug-generator";
 import { addGitHubAttribution } from "../../src/lib/kicad-parser";
 import { parseThumbnailKey } from "../../src/lib/r2-keys";
-import type { AppEnv } from "../env";
+import type { AppEnv, Env } from "../env";
 import { isUuid, requireAdmin } from "../auth";
 import { deleteUserAccount } from "../account";
 import { isUniqueViolation, newId, nowIso, type CircuitStatus } from "../db";
 import { createCircuitStorage } from "../r2";
 import { requestRebuild } from "../rebuild";
 import { computeGlobalStats } from "./public";
-import { readPngFile, storeProcessedSchematic, storeThumbnails } from "./circuits";
+import {
+  readPngFile,
+  storeProcessedSchematic,
+  storeThumbnails,
+  syncSchematicVisibility,
+} from "./circuits";
 
 type Ctx = Context<AppEnv>;
 
@@ -209,7 +214,13 @@ adminRoutes.post("/api/admin/batch-import", async (c) => {
           // No paper size is known here, so this one parses (admin-only path)
           const url = await storeProcessedSchematic(
             c.env,
-            { id, title: circuitData.title, sheet_size: null, paper_size: null },
+            {
+              id,
+              title: circuitData.title,
+              sheet_size: null,
+              paper_size: null,
+              status: circuitData.is_public ? "public" : "private",
+            },
             attributedSexpr,
           );
           await db
@@ -322,12 +333,16 @@ adminRoutes.get("/api/admin/batch-import", (c) =>
 // DELETE /api/admin/delete-all-thumbnails
 // ---------------------------------------------------------------------------
 
-const IMPORTER_USERNAME = "circuitsnips-importer";
-
-async function importerId(db: D1Database): Promise<string | null> {
-  const row = await db
-    .prepare("SELECT id FROM profiles WHERE username = ?")
-    .bind(IMPORTER_USERNAME)
+/**
+ * The importer account's profile id, from the BOT_USER_ID secret. Never
+ * looked up by username: usernames can be changed by their owners. Null
+ * (and the importer tools refuse) when it's unset or not a profile.
+ */
+async function importerId(env: Env): Promise<string | null> {
+  const id = env.BOT_USER_ID?.trim().toLowerCase();
+  if (!id || !isUuid(id)) return null;
+  const row = await env.DB.prepare("SELECT id FROM profiles WHERE id = ?")
+    .bind(id)
     .first<{ id: string }>();
   return row?.id ?? null;
 }
@@ -342,12 +357,12 @@ adminRoutes.delete("/api/admin/delete-all-thumbnails", async (c) => {
     if (!auth.ok) return authErrorResponse(c, auth.status, auth.error);
 
     const db = c.env.DB;
-    const ownerId = await importerId(db);
+    const ownerId = await importerId(c.env);
     if (!ownerId) {
       return errorResponse(
         c,
         ErrorCategory.NOT_FOUND,
-        "Importer user not found",
+        "Importer user not found (set BOT_USER_ID)",
         "The circuitsnips-importer user does not exist in the database",
         "Ensure the importer user account has been created",
         404,
@@ -496,11 +511,21 @@ adminRoutes.post("/api/admin/circuits/:id/status", async (c) => {
     return c.json({ error: "Expected a circuit id and status public|private|delisted" }, 400);
   }
   const updated = await c.env.DB.prepare(
-    "UPDATE circuits SET status = ? WHERE id = ? RETURNING slug",
+    `UPDATE circuits SET status = ? WHERE id = ?
+     RETURNING id, slug, title, sheet_size, paper_size, status`,
   )
     .bind(status as string, id.toLowerCase())
-    .first<{ slug: string }>();
+    .first<{
+      id: string;
+      slug: string;
+      title: string;
+      sheet_size: string | null;
+      paper_size: string | null;
+      status: string;
+    }>();
   if (!updated) return c.json({ error: "Circuit not found" }, 404);
+  // Take the processed schematic out of (or back into) the public bucket
+  await syncSchematicVisibility(c.env, new URL(c.req.url).origin, updated);
   requestRebuild(c, "circuit status changed by admin");
   return c.json({ success: true, status });
 });
@@ -730,9 +755,9 @@ adminRoutes.get("/api/admin/importer-circuits", async (c) => {
   if (!auth.ok) return c.json({ error: auth.error }, auth.status);
 
   const db = c.env.DB;
-  const ownerId = await importerId(db);
+  const ownerId = await importerId(c.env);
   if (!ownerId) {
-    return c.json({ circuits: [], total: 0, withThumbnails: 0, withoutThumbnails: 0 });
+    return c.json({ error: "BOT_USER_ID is not set to the importer's profile id" }, 503);
   }
   const limit = Math.min(Math.max(parseInt(c.req.query("limit") || "100", 10) || 100, 1), 1000);
   const offset = Math.max(parseInt(c.req.query("offset") || "0", 10) || 0, 0);

@@ -11,10 +11,15 @@ export interface Env {
   /** D1 database `circuitsnips` (schema: migrations/). */
   DB: D1Database;
   /**
-   * Public bucket `circuitsnips`: schematics/ (processed, KiCanvas-ready),
-   * sources/ (original uploads) and thumbnails/.
+   * Public bucket `circuitsnips`: thumbnails/ and the processed,
+   * KiCanvas-ready schematics/ of public circuits.
    */
   SCHEMATICS_BUCKET: R2Bucket;
+  /**
+   * Private bucket `circuitsnips-sources` (no public access): original
+   * uploads (sources/) and the processed schematics/ of non-public circuits.
+   */
+  SOURCES_BUCKET: R2Bucket;
 
   /** Public origin of SCHEMATICS_BUCKET, without a trailing slash (var). */
   R2_PUBLIC_URL: string;

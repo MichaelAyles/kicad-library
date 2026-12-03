@@ -169,6 +169,7 @@ describe("generateImport", () => {
       [C_OTHER_BATCH]: "public",
     });
     expect(report.circuits).toEqual({ public: 3, private: 1, delisted: 1 });
+    expect(report.delistedIds).toEqual([C_DELISTED]);
 
     // Counters come from the imported rows, not the export, and aren't doubled
     const pub = db.prepare("SELECT * FROM circuits WHERE id = ?").get(C_PUBLIC) as Record<string, unknown>;
@@ -335,7 +336,7 @@ describe("helpers", () => {
     const apply = applyScript(["001-profiles.sql"]);
     expect(apply).toContain('wrangler d1 execute circuitsnips "${TARGET[@]}" --yes --file "$HERE/001-profiles.sql"');
     const upload = uploadSourcesScript([C_PUBLIC]);
-    expect(upload).toContain(`"circuitsnips/sources/${C_PUBLIC}.kicad_sch"`);
+    expect(upload).toContain(`"circuitsnips-sources/sources/${C_PUBLIC}.kicad_sch"`);
     expect(upload).toContain('--cache-control "private, no-store"');
     expect(() => uploadSourcesScript(["$(rm -rf /)"])).toThrow(/Unsafe/);
   });

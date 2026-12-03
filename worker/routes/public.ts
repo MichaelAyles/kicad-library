@@ -177,7 +177,7 @@ publicRoutes.get("/api/schematic/:filename", edgeCache(), async (c) => {
 
     if (circuit?.status === "delisted") {
       return c.text("This circuit is no longer available.", 410, {
-        "Cache-Control": "public, max-age=3600",
+        "Cache-Control": "public, max-age=300",
       });
     }
 
@@ -188,7 +188,9 @@ publicRoutes.get("/api/schematic/:filename", edgeCache(), async (c) => {
           "This hierarchical sheet is not available",
         ),
         200,
-        plainHeaders("public, max-age=31536000, immutable"),
+        // Short and browser-only (no s-maxage, so never edge-cached): the
+        // slug may be a private circuit that's made public later
+        plainHeaders("public, max-age=300"),
       );
     }
 

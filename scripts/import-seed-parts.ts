@@ -31,9 +31,12 @@
  * is set once and never moved. batch_import_id stays NULL, so these are never
  * treated as scraper imports (or delisted with them).
  *
- * Storage: D1 table circuits (database circuitsnips), the processed file at
- * R2 schematics/<id>.kicad_sch, the original at sources/<id>.kicad_sch and
- * thumbnails at thumbnails/<id>/v<N>-<theme>.png (bucket circuitsnips).
+ * Storage: D1 table circuits (database circuitsnips); the processed file at
+ * R2 schematics/<id>.kicad_sch and thumbnails at
+ * thumbnails/<id>/v<N>-<theme>.png in the public bucket circuitsnips; the
+ * original at sources/<id>.kicad_sch in the private bucket
+ * circuitsnips-sources (as is the processed file of a circuit that isn't
+ * public).
  *
  * Requirements (not for --preview): the wrangler CLI logged in
  * (`npx wrangler login`), or CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID
@@ -43,6 +46,7 @@
  *                   the profile must exist)
  *   D1_DATABASE     default circuitsnips
  *   R2_BUCKET_NAME  default circuitsnips
+ *   R2_SOURCES_BUCKET_NAME  default circuitsnips-sources
  *   R2_PUBLIC_URL   default: R2_PUBLIC_URL in wrangler.jsonc
  */
 
@@ -154,12 +158,19 @@ function connect() {
     run,
     publicUrl,
   });
-  return { query: d1.query, publicUrl, ...r2 };
+  // Originals, and processed files of non-public circuits: never public
+  const sources = createR2({
+    bucket: process.env.R2_SOURCES_BUCKET_NAME || "circuitsnips-sources",
+    target: TARGET,
+    run,
+  });
+  return { query: d1.query, publicUrl, sources, ...r2 };
 }
 type Remote = ReturnType<typeof connect>;
 
 interface StoredCircuit extends Record<string, unknown> {
   user_id: string;
+  status: string;
   slug: string;
   schematic_r2_url: string | null;
   thumbnail_light_url: string | null;
@@ -194,19 +205,29 @@ async function sync(
 
   // R2 first: a row must never point at a missing or older schematic. If a
   // later step fails, the next run picks up where this one stopped.
+  //
+  // New circuits are public. One an admin has since made private or
+  // delisted keeps that status, and its processed file goes to the private
+  // bucket (schematic_r2_url NULL), as the worker does: nothing non-public
+  // is ever written to the public bucket.
   const key = getSchematicKey(row.id);
-  const schematicUrl = `${remote.publicUrl}/${key}?v=${part.schematicVersion}`;
-  const schematicChanged = stored?.schematic_r2_url !== schematicUrl;
+  const isPublic = !stored || stored.status === "public";
+  const versionedUrl = `${remote.publicUrl}/${key}?v=${part.schematicVersion}`;
+  const schematicUrl = isPublic ? versionedUrl : null;
+  const schematicChanged = isPublic
+    ? stored?.schematic_r2_url !== versionedUrl
+    : changedColumns(row, stored!).length > 0;
   const sourceKey = getSourceKey(row.id);
-  if (schematicChanged || !(await remote.exists(sourceKey))) {
+  if (schematicChanged || !(await remote.sources.exists(sourceKey))) {
     actions.push("source");
     if (EXECUTE)
-      await remote.put(sourceKey, part.source, SCHEMATIC_CONTENT_TYPE, SOURCE_CACHE_CONTROL);
+      await remote.sources.put(sourceKey, part.source, SCHEMATIC_CONTENT_TYPE, SOURCE_CACHE_CONTROL);
   }
-  if (schematicChanged || !(await remote.exists(key))) {
-    actions.push("schematic");
+  const schematicStore = isPublic ? remote : remote.sources;
+  if (schematicChanged || !(await schematicStore.exists(key))) {
+    actions.push(isPublic ? "schematic" : "schematic (private bucket)");
     if (EXECUTE)
-      await remote.put(key, part.processed, SCHEMATIC_CONTENT_TYPE, IMMUTABLE_CACHE_CONTROL);
+      await schematicStore.put(key, part.processed, SCHEMATIC_CONTENT_TYPE, IMMUTABLE_CACHE_CONTROL);
   }
 
   const owned = [

@@ -31,9 +31,12 @@
     }
   ],
   "r2_buckets": [
-    // Circuit files: schematics/ (processed), thumbnails/ and sources/
-    // (original uploads). Served publicly through R2_PUBLIC_URL.
-    { "binding": "SCHEMATICS_BUCKET", "bucket_name": "circuitsnips" }
+    // Public (R2_PUBLIC_URL): thumbnails/ and processed schematics/ of
+    // public circuits only
+    { "binding": "SCHEMATICS_BUCKET", "bucket_name": "circuitsnips" },
+    // Private (no public access): original uploads (sources/) and processed
+    // schematics/ of private and delisted circuits
+    { "binding": "SOURCES_BUCKET", "bucket_name": "circuitsnips-sources" }
   ],
   "vars": {
     "R2_PUBLIC_URL": "https://pub-5cfb1ad5b22e451db2e5711b584b49c9.r2.dev"

@@ -94,6 +94,8 @@ export interface ImportReport {
   sources: { kept: number; written: number; skippedDelisted: number; skippedUnknown: number };
   /** Non-delisted circuits with no kept source: no copy/download/rebuild. */
   circuitsWithoutSource: string[];
+  /** Ids of the delisted circuits (for delete-delisted-schematics.ts). */
+  delistedIds: string[];
   warnings: string[];
 }
 
@@ -361,6 +363,7 @@ export function generateImport(data: ExportData, options: GenerateOptions): Gene
   const statusCounts = { public: 0, private: 0, delisted: 0 };
   const sources: { id: string; content: string }[] = [];
   const circuitsWithoutSource: string[] = [];
+  const delistedIds: string[] = [];
   let skippedDelistedSources = 0;
   for (const c of data.circuits) {
     const cid = id(c.id);
@@ -382,6 +385,7 @@ export function generateImport(data: ExportData, options: GenerateOptions): Gene
 
     const status = circuitStatus(c, rule);
     statusCounts[status]++;
+    if (status === "delisted") delistedIds.push(cid);
 
     let batch = id(c.batch_import_id);
     if (batch && !batchIds.has(batch)) {
@@ -693,6 +697,7 @@ export function generateImport(data: ExportData, options: GenerateOptions): Gene
         skippedUnknown: skippedUnknownSources,
       },
       circuitsWithoutSource,
+      delistedIds,
       warnings,
     },
   };

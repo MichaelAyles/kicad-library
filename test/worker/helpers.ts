@@ -72,11 +72,15 @@ export type MemoryBucket = ReturnType<typeof memoryBucket>;
 
 export interface TestEnv extends Env {
   DB: TestD1;
+  /** The public bucket (SCHEMATICS_BUCKET). */
   bucket: MemoryBucket;
+  /** The private bucket (SOURCES_BUCKET). */
+  privateBucket: MemoryBucket;
 }
 
 export function testEnv(overrides: Partial<Env> = {}): TestEnv {
   const bucket = memoryBucket();
+  const privateBucket = memoryBucket();
   return {
     ASSETS: {
       fetch: vi.fn(async () => new Response("asset fallback", { status: 404 })),
@@ -84,6 +88,8 @@ export function testEnv(overrides: Partial<Env> = {}): TestEnv {
     DB: createTestD1(),
     SCHEMATICS_BUCKET: bucket as unknown as R2Bucket,
     bucket,
+    SOURCES_BUCKET: privateBucket as unknown as R2Bucket,
+    privateBucket,
     R2_PUBLIC_URL: "https://pub.example.r2.dev",
     WORKOS_CLIENT_ID: "client_test",
     WORKOS_API_KEY: "sk_test",

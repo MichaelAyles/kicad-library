@@ -15,17 +15,18 @@
  *            --sources    also download sources (cached by id; they never change)
  *
  * Remote needs a logged-in wrangler, or CLOUDFLARE_API_TOKEN (Account: D1
- * Read) and CLOUDFLARE_ACCOUNT_ID. Sources are read through the bucket's
- * public URL (R2_PUBLIC_URL, default from wrangler.jsonc), or with
- * `wrangler r2 object get --local` for --local.
+ * Read, plus Workers R2 Storage: Read for --sources) and
+ * CLOUDFLARE_ACCOUNT_ID. Sources live in the private bucket
+ * (circuitsnips-sources) and are read with `wrangler r2 object get`.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 const DATABASE = "circuitsnips";
-const BUCKET = "circuitsnips";
+const SOURCES_BUCKET = "circuitsnips-sources";
 const PAGE_SIZE = 500;
 const DOWNLOAD_CONCURRENCY = 8;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -49,11 +50,16 @@ function parseArgs(argv) {
   return args;
 }
 
-function wrangler(args, opts) {
-  const target = opts.local
+function targetArgs(opts) {
+  return opts.local
     ? ["--local", ...(opts.persistTo ? ["--persist-to", opts.persistTo] : [])]
     : ["--remote"];
-  return execFileSync("npx", ["--no-install", "wrangler", ...args, ...target], {
+}
+
+const execFileAsync = promisify(execFile);
+
+function wrangler(args, opts) {
+  return execFileSync("npx", ["--no-install", "wrangler", ...args, ...targetArgs(opts)], {
     encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,
     stdio: ["ignore", "pipe", "inherit"],
@@ -103,20 +109,11 @@ function toCircuit(row) {
   };
 }
 
-function readR2PublicUrl() {
-  if (process.env.R2_PUBLIC_URL) return process.env.R2_PUBLIC_URL.replace(/\/+$/, "");
-  const config = readFileSync("wrangler.jsonc", "utf8");
-  const match = config.match(/"R2_PUBLIC_URL"\s*:\s*"([^"]+)"/);
-  if (!match) throw new Error("R2_PUBLIC_URL is not set and not in wrangler.jsonc");
-  return match[1].replace(/\/+$/, "");
-}
-
 async function downloadSources(circuits, dir, opts) {
   mkdirSync(dir, { recursive: true });
   const todo = circuits.filter(
     (c) => UUID_RE.test(c.id) && !existsSync(join(dir, `${c.id}.kicad_sch`)),
   );
-  const base = opts.local ? null : readR2PublicUrl();
   let saved = 0;
   let missing = 0;
 
@@ -124,22 +121,20 @@ async function downloadSources(circuits, dir, opts) {
     const file = join(dir, `${circuit.id}.kicad_sch`);
     const key = `sources/${circuit.id}.kicad_sch`;
     try {
-      if (opts.local) {
-        wrangler(["r2", "object", "get", `${BUCKET}/${key}`, "--file", `${file}.tmp`], opts);
-      } else {
-        const res = await fetch(`${base}/${key}`);
-        if (res.status === 404) {
-          missing++;
-          return;
-        }
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        writeFileSync(`${file}.tmp`, Buffer.from(await res.arrayBuffer()));
-      }
+      await execFileAsync(
+        "npx",
+        [
+          "--no-install", "wrangler", "r2", "object", "get",
+          `${SOURCES_BUCKET}/${key}`, "--file", `${file}.tmp`, ...targetArgs(opts),
+        ],
+        { maxBuffer: 16 * 1024 * 1024 },
+      );
+      if (!existsSync(`${file}.tmp`)) throw new Error("not found");
       renameSync(`${file}.tmp`, file);
       saved++;
     } catch (error) {
       missing++;
-      console.warn(`  no source for ${circuit.id}: ${error.message.split("\n")[0]}`);
+      console.warn(`  no source for ${circuit.id}: ${String(error.message).split("\n")[0]}`);
     }
   };
 
