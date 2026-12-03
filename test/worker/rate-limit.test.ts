@@ -18,12 +18,12 @@ describe("rateLimit middleware", () => {
     const app = limitedApp(2);
     const ip = freshIp();
 
-    const first = await app.request("/api/circuits", from(ip), testEnv());
+    const first = await app.request("/api/profiles/x", from(ip), testEnv());
     expect(first.status).toBe(200);
     expect(first.headers.get("X-RateLimit-Limit")).toBe("2");
     expect(first.headers.get("X-RateLimit-Remaining")).toBe("1");
 
-    expect((await app.request("/api/circuits", from(ip), testEnv())).status).toBe(200);
+    expect((await app.request("/api/profiles/x", from(ip), testEnv())).status).toBe(200);
 
     const blocked = await app.request("/api/user/delete", from(ip), testEnv());
     expect(blocked.status).toBe(429);
@@ -39,9 +39,9 @@ describe("rateLimit middleware", () => {
     const app = limitedApp(1);
     const a = freshIp();
     const b = freshIp();
-    expect((await app.request("/api/circuits", from(a), testEnv())).status).toBe(200);
-    expect((await app.request("/api/circuits", from(a), testEnv())).status).toBe(429);
-    expect((await app.request("/api/circuits", from(b), testEnv())).status).toBe(200);
+    expect((await app.request("/api/profiles/x", from(a), testEnv())).status).toBe(200);
+    expect((await app.request("/api/profiles/x", from(a), testEnv())).status).toBe(429);
+    expect((await app.request("/api/profiles/x", from(b), testEnv())).status).toBe(200);
   });
 
   it("does not limit the edge-cached public routes", async () => {

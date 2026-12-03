@@ -16,8 +16,9 @@ import type { AppEnv } from "./env";
  * from the Next middleware matcher too, so cached hits never count against
  * a client's limit.
  */
-export function isRateLimitExempt(path: string): boolean {
+export function isRateLimitExempt(path: string, method = "GET"): boolean {
   return (
+    (path === "/api/circuits" && method === "GET") ||
     path === "/api/search" ||
     path === "/api/stats" ||
     path === "/api/tags" ||
@@ -43,7 +44,7 @@ export function rateLimit(
   config: RateLimitConfig = RateLimitPresets.MODERATE,
 ): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
-    if (isRateLimitExempt(c.req.path)) return next();
+    if (isRateLimitExempt(c.req.path, c.req.method)) return next();
 
     const result = checkRateLimit(`api:default:${clientIp(c)}`, config);
     const headers = {
@@ -91,6 +92,39 @@ function setHeaders(c: Context, headers: Record<string, string>) {
     }
     c.res = copy;
   }
+}
+
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/**
+ * CSRF protection for cookie sessions. Unsafe methods (POST, PUT, PATCH,
+ * DELETE) must come from this origin:
+ * - an `Origin` header, when present, must equal the request's origin;
+ * - without one (browsers always send it on these methods), the request may
+ *   not carry a session cookie, and `Sec-Fetch-Site`, when present, must be
+ *   same-origin.
+ * Scripts using ADMIN_API_KEY send no cookie and no Origin, so they pass.
+ * The session cookie is also SameSite=Lax, so cross-site subrequests never
+ * carry it in the first place.
+ */
+export function sameOriginWrites(): MiddlewareHandler<AppEnv> {
+  return async (c, next) => {
+    if (SAFE_METHODS.has(c.req.method)) return next();
+
+    const origin = c.req.header("Origin");
+    const self = new URL(c.req.url).origin;
+    const fetchSite = c.req.header("Sec-Fetch-Site");
+    const hasCookie = (c.req.header("Cookie") ?? "").includes("__Host-cs_");
+
+    const allowed = origin
+      ? origin === self
+      : !hasCookie && (!fetchSite || fetchSite === "same-origin" || fetchSite === "none");
+
+    if (!allowed) {
+      return c.json({ error: "Cross-origin request blocked" }, 403);
+    }
+    return next();
+  };
 }
 
 /** Run a promise after the response, or await it outside Workers (tests). */

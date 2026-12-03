@@ -1,44 +1,41 @@
 /**
- * Bindings, vars and secrets of the API worker (wrangler.worker.jsonc).
+ * Bindings, vars and secrets of the API worker (wrangler.jsonc).
  *
  * Vars live in the wrangler config; secrets are set with
- * `wrangler secret put <NAME> -c wrangler.worker.jsonc` (or `.dev.vars`
- * locally). Code should read them from `c.env`, not `process.env`.
+ * `wrangler secret put <NAME>` (or `.dev.vars` locally). Code should read
+ * them from `c.env`, not `process.env`.
  */
 export interface Env {
   /** Static export (`out/`), for pages the asset router didn't match. */
   ASSETS: Fetcher;
-  /** Public bucket `circuitsnips`: schematics/ and thumbnails/. */
+  /** D1 database `circuitsnips` (schema: migrations/). */
+  DB: D1Database;
+  /**
+   * Public bucket `circuitsnips`: schematics/ (processed, KiCanvas-ready),
+   * sources/ (original uploads) and thumbnails/.
+   */
   SCHEMATICS_BUCKET: R2Bucket;
 
   /** Public origin of SCHEMATICS_BUCKET, without a trailing slash (var). */
   R2_PUBLIC_URL: string;
-  /** https://<ref>.supabase.co (var). */
-  SUPABASE_URL: string;
-  /** Secret (public in practice, but kept with the others). */
-  SUPABASE_ANON_KEY: string;
-  /** Secret. Bypasses RLS: admin routes and server-side writes only. */
-  SUPABASE_SERVICE_ROLE_KEY: string;
-  /** Secret. Bearer key accepted by /api/admin/batch-import (scripts). */
+
+  /** Secret. Bearer key accepted by the admin import endpoints (scripts). */
   ADMIN_API_KEY?: string;
   /** Owner of batch-imported circuits (profiles.id of the importer bot). */
   BOT_USER_ID?: string;
 
-  /**
-   * WorkOS AuthKit client id. When set, access tokens issued by WorkOS are
-   * accepted alongside Supabase Auth tokens.
-   */
+  /** WorkOS client id (client_...). Required for sign-in. */
   WORKOS_CLIENT_ID?: string;
   /**
-   * Optional expected `iss` of WorkOS access tokens (e.g. a custom auth
-   * domain). When set, WorkOS tokens with any other issuer are rejected.
-   */
-  WORKOS_ISSUER?: string;
-  /**
-   * Secret. WorkOS API key: links first-time WorkOS users to a profile
-   * (/api/me) and deletes WorkOS users with their account.
+   * Secret. WorkOS API key: exchanges sign-in codes and deletes WorkOS users
+   * with their account. Required for sign-in.
    */
   WORKOS_API_KEY?: string;
+  /**
+   * Optional var. Redirect URI registered in WorkOS; defaults to
+   * `<request origin>/api/auth/callback`.
+   */
+  WORKOS_REDIRECT_URI?: string;
 
   /**
    * Secret. GitHub token (fine-grained, this repository, "Actions: Read and
@@ -51,13 +48,13 @@ export interface Env {
   GITHUB_REPOSITORY?: string;
 }
 
-/** The authenticated caller, whichever identity provider issued the token. */
+/** The signed-in caller (from the session cookie). */
 export interface RequestUser {
-  /** Supabase user uuid (auth.users.id / profiles.id). */
+  /** profiles.id */
   id: string;
   isAdmin: boolean;
-  /** The bearer token the request was authenticated with. */
-  token: string;
+  /** sessions.id_hash of the session the request came with. */
+  sessionHash: string;
 }
 
 export interface AppEnv {

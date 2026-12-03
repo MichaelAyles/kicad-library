@@ -8,25 +8,26 @@
  * each upload reserves a fresh number with an optimistic lock on it before
  * writing any object.
  *
- * The storage and database clients are injected so the same logic runs in
- * the Next routes (AWS SDK, thumbnail-versions.ts) and the API worker (R2
- * binding).
+ * The database is reached through a plain SQL function so the same logic runs
+ * in the API worker (D1 binding) and the seed importer (wrangler d1 execute).
  */
 
-import type { SupabaseClient } from "@supabase/supabase-js";
+/** Runs one statement with positional `?` parameters and returns its rows. */
+export type SqlQuery = <T = Record<string, unknown>>(
+  sql: string,
+  params: (string | number | null)[],
+) => Promise<T[]>;
 
 /**
  * Version numbers above this are ignored when computing the next version, so
- * a bad value in the DB, R2 or history (thumbnail_version is client-writable
- * through some paths) can't push allocation towards INT_MAX.
+ * a bad value in the DB, R2 or history can't push allocation towards INT_MAX.
  */
 export const MAX_THUMBNAIL_VERSION = 1_000_000;
 
 const MAX_ATTEMPTS = 4;
 
 export interface ThumbnailVersionDeps {
-  /** Service-role client. */
-  admin: SupabaseClient;
+  query: SqlQuery;
   /** Every thumbnail object stored for the circuit, in any layout. */
   listCircuitThumbnails: (circuitId: string) => Promise<{ version: number }[]>;
 }
@@ -50,35 +51,27 @@ export type VersionReservation =
  * next = max(thumbnail_version, highest version in R2, highest version in
  * thumbnail_history) + 1, written with
  * `UPDATE circuits SET thumbnail_version = next
- *  WHERE id = X AND thumbnail_version IS NOT DISTINCT FROM <value read>`
+ *  WHERE id = X AND thumbnail_version IS <value read>`
  * and retried when another request got there first.
  *
  * @param circuitId lowercase circuit UUID
  * @param dbVersion circuits.thumbnail_version as already read by the caller
  */
 export async function reserveThumbnailVersionWith(
-  { admin, listCircuitThumbnails }: ThumbnailVersionDeps,
+  { query, listCircuitThumbnails }: ThumbnailVersionDeps,
   circuitId: string,
   dbVersion: number | null,
 ): Promise<VersionReservation> {
-  const [stored, historyResult] = await Promise.all([
+  const [stored, history] = await Promise.all([
     listCircuitThumbnails(circuitId),
-    admin
-      .from("thumbnail_history")
-      .select("version")
-      .eq("circuit_id", circuitId)
-      .lte("version", MAX_THUMBNAIL_VERSION)
-      .order("version", { ascending: false })
-      .limit(1)
-      .maybeSingle(),
+    query<{ version: number | null }>(
+      `SELECT max(version) AS version FROM thumbnail_history
+       WHERE circuit_id = ? AND version <= ?`,
+      [circuitId, MAX_THUMBNAIL_VERSION],
+    ),
   ]);
-  if (historyResult.error) {
-    throw new Error(
-      `Failed to read thumbnail history: ${historyResult.error.message}`,
-    );
-  }
   const usedFloor = Math.max(
-    sane(historyResult.data?.version),
+    sane(history[0]?.version),
     ...stored.map((t) => sane(t.version)),
   );
 
@@ -87,33 +80,22 @@ export async function reserveThumbnailVersionWith(
     const next = Math.max(sane(current), usedFloor) + 1;
     if (next > MAX_THUMBNAIL_VERSION) return { ok: false, reason: "exhausted" };
 
-    const update = admin
-      .from("circuits")
-      .update({ thumbnail_version: next })
-      .eq("id", circuitId);
-    const { data, error } = await (
-      current === null
-        ? update.is("thumbnail_version", null)
-        : update.eq("thumbnail_version", current)
-    )
-      .select("thumbnail_version")
-      .maybeSingle();
-    if (error) {
-      throw new Error(`Failed to reserve thumbnail version: ${error.message}`);
-    }
-    if (data) return { ok: true, version: next };
+    // `IS` matches NULL as well as equal values
+    const updated = await query(
+      `UPDATE circuits SET thumbnail_version = ?
+       WHERE id = ? AND thumbnail_version IS ?
+       RETURNING thumbnail_version`,
+      [next, circuitId, current],
+    );
+    if (updated.length > 0) return { ok: true, version: next };
 
     // Someone else changed thumbnail_version; re-read and try again
-    const { data: refreshed, error: readError } = await admin
-      .from("circuits")
-      .select("thumbnail_version")
-      .eq("id", circuitId)
-      .maybeSingle();
-    if (readError) {
-      throw new Error(`Failed to read circuit: ${readError.message}`);
-    }
-    if (!refreshed) return { ok: false, reason: "not_found" };
-    current = refreshed.thumbnail_version;
+    const refreshed = await query<{ thumbnail_version: number | null }>(
+      "SELECT thumbnail_version FROM circuits WHERE id = ?",
+      [circuitId],
+    );
+    if (refreshed.length === 0) return { ok: false, reason: "not_found" };
+    current = refreshed[0].thumbnail_version;
   }
   return { ok: false, reason: "conflict" };
 }
@@ -123,7 +105,7 @@ export interface ThumbnailHistoryEntry {
   version: number;
   lightUrl: string;
   darkUrl: string;
-  regeneratedBy: string;
+  regeneratedBy: string | null;
   notes: string | null;
 }
 
@@ -134,29 +116,41 @@ export interface ThumbnailHistoryEntry {
  * Returns an error message, or null on success.
  */
 export async function recordThumbnailHistoryWith(
-  admin: SupabaseClient,
+  query: SqlQuery,
   entry: ThumbnailHistoryEntry,
+  newId: () => string = () => crypto.randomUUID(),
 ): Promise<string | null> {
-  const { error: upsertError } = await admin.from("thumbnail_history").upsert(
-    {
-      circuit_id: entry.circuitId,
-      version: entry.version,
-      thumbnail_light_url: entry.lightUrl,
-      thumbnail_dark_url: entry.darkUrl,
-      regenerated_by: entry.regeneratedBy,
-      regenerated_at: new Date().toISOString(),
-      is_current: true,
-      notes: entry.notes,
-    },
-    { onConflict: "circuit_id,version" },
-  );
-  if (upsertError) return upsertError.message;
-
-  const { error: clearError } = await admin
-    .from("thumbnail_history")
-    .update({ is_current: false })
-    .eq("circuit_id", entry.circuitId)
-    .eq("is_current", true)
-    .neq("version", entry.version);
-  return clearError ? clearError.message : null;
+  try {
+    await query(
+      `INSERT INTO thumbnail_history
+         (id, circuit_id, version, thumbnail_light_url, thumbnail_dark_url,
+          regenerated_by, regenerated_at, is_current, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+       ON CONFLICT (circuit_id, version) DO UPDATE SET
+         thumbnail_light_url = excluded.thumbnail_light_url,
+         thumbnail_dark_url = excluded.thumbnail_dark_url,
+         regenerated_by = excluded.regenerated_by,
+         regenerated_at = excluded.regenerated_at,
+         is_current = 1,
+         notes = excluded.notes`,
+      [
+        newId(),
+        entry.circuitId,
+        entry.version,
+        entry.lightUrl,
+        entry.darkUrl,
+        entry.regeneratedBy,
+        new Date().toISOString(),
+        entry.notes,
+      ],
+    );
+    await query(
+      `UPDATE thumbnail_history SET is_current = 0
+       WHERE circuit_id = ? AND is_current = 1 AND version <> ?`,
+      [entry.circuitId, entry.version],
+    );
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 }

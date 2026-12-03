@@ -1,11 +1,10 @@
 /**
- * Admin routes. Ports of src/app/api/admin/*\/route.ts. Every handler calls
- * requireAdmin() first; only batch-import also accepts ADMIN_API_KEY.
+ * Admin routes. Every handler calls requireAdmin() first; only batch-import
+ * also accepts ADMIN_API_KEY.
  */
 
 import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import {
   validateImportBatch,
@@ -15,17 +14,14 @@ import { transformToCircuit } from "../../src/lib/batch-import/transformer";
 import { generateUniqueSlug } from "../../src/lib/batch-import/slug-generator";
 import { addGitHubAttribution } from "../../src/lib/kicad-parser";
 import { parseThumbnailKey } from "../../src/lib/r2-keys";
-import {
-  recordThumbnailHistoryWith,
-  reserveThumbnailVersionWith,
-} from "../../src/lib/thumbnail-versions-core";
-import { deleteUserAccountWith } from "../../src/lib/account-deletion-core";
-import { accountDeletionDeps } from "../account";
 import type { AppEnv } from "../env";
 import { isUuid, requireAdmin } from "../auth";
+import { deleteUserAccount } from "../account";
+import { isUniqueViolation, newId, nowIso, type CircuitStatus } from "../db";
 import { createCircuitStorage } from "../r2";
-import { createAdminClient } from "../supabase";
 import { requestRebuild } from "../rebuild";
+import { computeGlobalStats } from "./public";
+import { readPngFile, storeProcessedSchematic, storeThumbnails } from "./circuits";
 
 type Ctx = Context<AppEnv>;
 
@@ -121,8 +117,10 @@ adminRoutes.post("/api/admin/batch-import", async (c) => {
       );
     }
 
-    const supabase = createAdminClient(c.env);
+    const db = c.env.DB;
     const storage = createCircuitStorage(c.env);
+    const slugExists = async (slug: string) =>
+      !!(await db.prepare("SELECT 1 FROM circuits WHERE slug = ?").bind(slug).first());
 
     const results: ImportResult[] = [];
     let importedCount = 0;
@@ -145,7 +143,7 @@ adminRoutes.post("/api/admin/batch-import", async (c) => {
 
       try {
         const slug = await generateUniqueSlug(
-          supabase,
+          slugExists,
           record.subcircuit.name,
           record.repo_name,
         );
@@ -164,52 +162,73 @@ adminRoutes.post("/api/admin/batch-import", async (c) => {
           slug,
           botUserId,
         );
+        const id = newId();
+        const now = nowIso();
 
-        const { data: insertedCircuit, error: insertError } = await supabase
-          .from("circuits")
-          .insert(circuitData)
-          .select("id, slug")
-          .single();
-
-        if (insertError) {
-          if (insertError.code === "23505") {
-            results.push({
-              source_file_id: record.source_file_id,
-              status: "skipped",
-              reason: `Duplicate slug: ${slug}`,
-            });
-            skippedCount++;
-          } else {
-            throw insertError;
-          }
-        } else {
-          try {
-            const r2Url = await storage.processAndUploadSchematic({
-              circuitId: insertedCircuit.id,
-              rawSexpr: attributedSexpr,
-              title: record.subcircuit.name,
-              sheetSizeOverride: null, // Auto-detect for batch imports
-            });
-            await supabase
-              .from("circuits")
-              .update({ schematic_r2_url: r2Url })
-              .eq("id", insertedCircuit.id);
-          } catch (r2Error) {
-            // Not fatal: /api/schematic regenerates from raw_sexpr on demand
-            console.error(
-              `Failed to upload schematic to R2 for ${insertedCircuit.id}:`,
-              r2Error,
-            );
-          }
-
+        try {
+          await db
+            .prepare(
+              `INSERT INTO circuits (
+                 id, slug, title, description, user_id, component_count,
+                 wire_count, net_count, category, tags, license, status,
+                 github_owner, github_repo, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .bind(
+              id,
+              circuitData.slug,
+              circuitData.title,
+              circuitData.description,
+              circuitData.user_id,
+              circuitData.component_count,
+              circuitData.wire_count,
+              circuitData.net_count,
+              circuitData.category,
+              JSON.stringify(circuitData.tags),
+              circuitData.license,
+              circuitData.is_public ? "public" : "private",
+              circuitData.github_owner,
+              circuitData.github_repo,
+              now,
+              now,
+            )
+            .run();
+        } catch (insertError) {
+          if (!isUniqueViolation(insertError)) throw insertError;
           results.push({
             source_file_id: record.source_file_id,
-            status: "success",
-            circuit_id: insertedCircuit.id,
-            slug: insertedCircuit.slug,
+            status: "skipped",
+            reason: `Duplicate slug: ${slug}`,
           });
-          importedCount++;
+          skippedCount++;
+          continue;
         }
+
+        try {
+          await storage.uploadSource(id, attributedSexpr);
+          // No paper size is known here, so this one parses (admin-only path)
+          const url = await storeProcessedSchematic(
+            c.env,
+            { id, title: circuitData.title, sheet_size: null, paper_size: null },
+            attributedSexpr,
+          );
+          await db
+            .prepare("UPDATE circuits SET schematic_r2_url = ? WHERE id = ?")
+            .bind(url, id)
+            .run();
+        } catch (r2Error) {
+          // Not fatal: /api/schematic rebuilds from the source on demand
+          console.error(`Failed to upload schematic to R2 for ${id}:`, r2Error);
+        }
+
+        const insertedCircuit = { id, slug };
+        results.push({
+          source_file_id: record.source_file_id,
+          status: "success",
+          circuit_id: insertedCircuit.id,
+          slug: insertedCircuit.slug,
+        });
+        importedCount++;
       } catch (error: any) {
         console.error(`Error importing record ${record.source_file_id}:`, error);
         results.push({
@@ -303,6 +322,16 @@ adminRoutes.get("/api/admin/batch-import", (c) =>
 // DELETE /api/admin/delete-all-thumbnails
 // ---------------------------------------------------------------------------
 
+const IMPORTER_USERNAME = "circuitsnips-importer";
+
+async function importerId(db: D1Database): Promise<string | null> {
+  const row = await db
+    .prepare("SELECT id FROM profiles WHERE username = ?")
+    .bind(IMPORTER_USERNAME)
+    .first<{ id: string }>();
+  return row?.id ?? null;
+}
+
 /**
  * Delete every thumbnail of the circuitsnips-importer's circuits: R2 files,
  * thumbnail_history rows, and the thumbnail URLs on the circuits.
@@ -312,15 +341,9 @@ adminRoutes.delete("/api/admin/delete-all-thumbnails", async (c) => {
     const auth = await requireAdmin(c);
     if (!auth.ok) return authErrorResponse(c, auth.status, auth.error);
 
-    const adminClient = createAdminClient(c.env);
-
-    const { data: importerUser, error: importerError } = await adminClient
-      .from("profiles")
-      .select("id")
-      .eq("username", "circuitsnips-importer")
-      .single();
-
-    if (importerError || !importerUser) {
+    const db = c.env.DB;
+    const ownerId = await importerId(db);
+    if (!ownerId) {
       return errorResponse(
         c,
         ErrorCategory.NOT_FOUND,
@@ -331,37 +354,13 @@ adminRoutes.delete("/api/admin/delete-all-thumbnails", async (c) => {
       );
     }
 
-    // Fetch every importer circuit, paging past the 1000-row cap
-    let allCircuits: any[] = [];
-    const pageSize = 1000;
-    for (let page = 0; ; page++) {
-      const { data: circuits, error: fetchError } = await adminClient
-        .from("circuits")
-        .select("id, user_id, thumbnail_light_url, thumbnail_dark_url")
-        .eq("user_id", importerUser.id)
-        .range(page * pageSize, (page + 1) * pageSize - 1);
+    const { results } = await db
+      .prepare("SELECT id FROM circuits WHERE user_id = ?")
+      .bind(ownerId)
+      .all<{ id: string }>();
+    const circuits = results ?? [];
 
-      if (fetchError) {
-        console.error("Error fetching circuits:", fetchError);
-        return errorResponse(
-          c,
-          ErrorCategory.DATABASE,
-          "Failed to fetch circuits",
-          fetchError.message,
-          "Database query failed. Please try again",
-          500,
-        );
-      }
-      if (!circuits || circuits.length === 0) break;
-      allCircuits = allCircuits.concat(circuits);
-      if (circuits.length < pageSize) break;
-    }
-
-    console.log(
-      `Found ${allCircuits.length} total circuits for circuitsnips-importer`,
-    );
-
-    if (allCircuits.length === 0) {
+    if (circuits.length === 0) {
       return c.json({
         success: true,
         message: "No circuits found for circuitsnips-importer",
@@ -369,25 +368,17 @@ adminRoutes.delete("/api/admin/delete-all-thumbnails", async (c) => {
       });
     }
 
-    const circuits = allCircuits;
-
     let deletedFiles = 0;
     let failedFiles = 0;
     try {
       const storage = createCircuitStorage(c.env);
-      const circuitIdSet = new Set(
-        circuits.map((circuit) => String(circuit.id).toLowerCase()),
-      );
+      const circuitIdSet = new Set(circuits.map((circuit) => circuit.id.toLowerCase()));
 
       // parseThumbnailKey matches every layout and returns lowercase ids
-      const keysToDelete = (await storage.listKeys("thumbnails/")).filter(
-        (key) => {
-          const parsed = parseThumbnailKey(key);
-          return parsed !== null && circuitIdSet.has(parsed.circuitId);
-        },
-      );
-      console.log(`Found ${keysToDelete.length} thumbnail files to delete in R2`);
-
+      const keysToDelete = (await storage.listKeys("thumbnails/")).filter((key) => {
+        const parsed = parseThumbnailKey(key);
+        return parsed !== null && circuitIdSet.has(parsed.circuitId);
+      });
       const deleteResult = await storage.deleteKeys(keysToDelete);
       deletedFiles = deleteResult.deleted;
       failedFiles = deleteResult.failed;
@@ -396,42 +387,22 @@ adminRoutes.delete("/api/admin/delete-all-thumbnails", async (c) => {
       // Continue to database update even if file deletion fails
     }
 
-    // Chunk the ids: thousands in one `.in()` overflow the URL length limit
-    const circuitIds = circuits.map((circuit) => circuit.id);
-    const HISTORY_CHUNK_SIZE = 100;
-    let historyChunksFailed = 0;
-    for (let i = 0; i < circuitIds.length; i += HISTORY_CHUNK_SIZE) {
-      const { error: historyDeleteError } = await adminClient
-        .from("thumbnail_history")
-        .delete()
-        .in("circuit_id", circuitIds.slice(i, i + HISTORY_CHUNK_SIZE));
-      if (historyDeleteError) {
-        historyChunksFailed++;
-        console.warn(
-          "Error deleting thumbnail history chunk (non-critical):",
-          historyDeleteError,
-        );
-      }
-    }
-
     // thumbnail_version is deliberately kept: versioned keys are cached as
     // immutable, so the next regeneration must not reuse old numbers.
-    const { error: updateError } = await adminClient
-      .from("circuits")
-      .update({ thumbnail_light_url: null, thumbnail_dark_url: null })
-      .eq("user_id", importerUser.id);
-
-    if (updateError) {
-      console.error("Error updating database:", updateError);
-      return errorResponse(
-        c,
-        ErrorCategory.DATABASE,
-        "Failed to update circuit records",
-        updateError.message,
-        "Storage files were deleted but database update failed. Please try deleting again.",
-        500,
-      );
-    }
+    await db.batch([
+      db
+        .prepare(
+          `DELETE FROM thumbnail_history
+           WHERE circuit_id IN (SELECT id FROM circuits WHERE user_id = ?)`,
+        )
+        .bind(ownerId),
+      db
+        .prepare(
+          `UPDATE circuits SET thumbnail_light_url = NULL, thumbnail_dark_url = NULL
+           WHERE user_id = ?`,
+        )
+        .bind(ownerId),
+    ]);
 
     return c.json({
       success: true,
@@ -439,33 +410,16 @@ adminRoutes.delete("/api/admin/delete-all-thumbnails", async (c) => {
       circuitsUpdated: circuits.length,
       filesDeleted: deletedFiles,
       filesFailed: failedFiles,
-      historyChunksFailed,
+      historyChunksFailed: 0,
     });
   } catch (error: any) {
     console.error("Error in delete-all-thumbnails:", error);
-
-    let category = ErrorCategory.INTERNAL;
-    let suggestion =
-      "Please try again or contact support if the problem persists";
-    if (
-      error.message?.includes("timeout") ||
-      error.message?.includes("ETIMEDOUT")
-    ) {
-      category = ErrorCategory.TIMEOUT;
-      suggestion =
-        "The operation took too long. The database may be under heavy load. Try again later.";
-    } else if (error.message?.includes("storage")) {
-      category = ErrorCategory.STORAGE;
-      suggestion =
-        "Storage operation failed. Check storage quota and permissions.";
-    }
-
     return errorResponse(
       c,
-      category,
+      ErrorCategory.INTERNAL,
       "Bulk thumbnail deletion failed",
       error.message || "Unknown error",
-      suggestion,
+      "Please try again or contact support if the problem persists",
       500,
     );
   }
@@ -491,27 +445,17 @@ adminRoutes.delete("/api/admin/delete-circuit", async (c) => {
     }
 
     // Cascades handle related rows
-    const { error } = await createAdminClient(c.env)
-      .from("circuits")
-      .delete()
-      .eq("id", circuitId);
+    await c.env.DB.prepare("DELETE FROM circuits WHERE id = ?")
+      .bind(circuitId.toLowerCase())
+      .run();
 
-    if (error) {
-      console.error("Error deleting circuit:", error);
-      return c.json(
-        { error: "Failed to delete circuit", details: error.message },
-        500,
-      );
-    }
-
-    // Remove the circuit's public files from R2 (best effort)
+    // Remove the circuit's files from R2 (best effort)
     try {
       await createCircuitStorage(c.env).deleteCircuitFiles(circuitId);
     } catch (r2Error) {
       console.error("Circuit deleted but R2 cleanup failed:", r2Error);
     }
 
-    // Remove its static page
     requestRebuild(c, "circuit deleted by admin");
 
     return c.json({ success: true, message: "Circuit deleted successfully" });
@@ -528,12 +472,38 @@ adminRoutes.get("/api/admin/delete-circuit", (c) =>
   c.json({
     endpoint: "DELETE /api/admin/delete-circuit",
     description: "Delete a circuit (admin only)",
-    authentication: "Bearer token in Authorization header",
+    authentication: "Admin session",
     request_format: {
       circuitId: "string (UUID)",
     },
   }),
 );
+
+// ---------------------------------------------------------------------------
+// POST /api/admin/circuits/:id/status: delist, relist, hide
+// ---------------------------------------------------------------------------
+
+const STATUSES: CircuitStatus[] = ["public", "private", "delisted"];
+
+adminRoutes.post("/api/admin/circuits/:id/status", async (c) => {
+  const auth = await requireAdmin(c);
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+  const id = c.req.param("id");
+  const { status } = ((await c.req.json().catch(() => null)) ?? {}) as {
+    status?: unknown;
+  };
+  if (!isUuid(id) || !STATUSES.includes(status as CircuitStatus)) {
+    return c.json({ error: "Expected a circuit id and status public|private|delisted" }, 400);
+  }
+  const updated = await c.env.DB.prepare(
+    "UPDATE circuits SET status = ? WHERE id = ? RETURNING slug",
+  )
+    .bind(status as string, id.toLowerCase())
+    .first<{ slug: string }>();
+  if (!updated) return c.json({ error: "Circuit not found" }, 404);
+  requestRebuild(c, "circuit status changed by admin");
+  return c.json({ success: true, status });
+});
 
 // ---------------------------------------------------------------------------
 // /api/admin/delete-user (DELETE deletes, POST searches users)
@@ -546,35 +516,24 @@ adminRoutes.delete("/api/admin/delete-user", async (c) => {
       return c.json({ error: auth.error }, auth.status);
     }
 
-    const supabase = createAdminClient(c.env);
     const { userId } = await c.req.json();
-
-    if (!userId) {
+    if (!userId || !isUuid(userId)) {
       return c.json({ error: "User ID is required" }, 400);
     }
-
-    if (userId === auth.user.id) {
+    if (userId.toLowerCase() === auth.user.id) {
       return c.json({ error: "Cannot delete your own admin account" }, 400);
     }
 
-    const { data: userProfile } = await supabase
-      .from("profiles")
-      .select("username, id")
-      .eq("id", userId)
-      .single();
-
+    const userProfile = await c.env.DB.prepare(
+      "SELECT id, username FROM profiles WHERE id = ?",
+    )
+      .bind(userId.toLowerCase())
+      .first<{ id: string; username: string }>();
     if (!userProfile) {
       return c.json({ error: "User not found" }, 404);
     }
 
-    // Deletes the login(s) and the profile, which cascades to all related
-    // data; R2 files and the WorkOS user are cleaned up afterwards
-    const { circuitCount } = await deleteUserAccountWith(
-      accountDeletionDeps(c.env),
-      userId,
-    );
-
-    // Remove the static pages of the user's circuits
+    const { circuitCount } = await deleteUserAccount(c.env, userProfile.id);
     if (circuitCount > 0) requestRebuild(c, "user deleted by admin");
 
     return c.json({
@@ -583,7 +542,7 @@ adminRoutes.delete("/api/admin/delete-user", async (c) => {
       deletedUser: {
         id: userProfile.id,
         username: userProfile.username,
-        circuitCount: circuitCount || 0,
+        circuitCount,
       },
     });
   } catch (error: any) {
@@ -592,113 +551,35 @@ adminRoutes.delete("/api/admin/delete-user", async (c) => {
   }
 });
 
-// PostgREST caps a single response at 1000 rows
-const PAGE_SIZE = 1000;
-
-/** Every row of `table` owned by any of `userIds`, paging past the cap. */
-async function fetchRowsForUsers<T>(
-  supabase: SupabaseClient,
-  table: string,
-  columns: string,
-  userIds: string[],
-): Promise<T[]> {
-  const rows: T[] = [];
-  for (let from = 0; ; from += PAGE_SIZE) {
-    const { data, error } = await supabase
-      .from(table)
-      .select(columns)
-      .in("user_id", userIds)
-      .order("id")
-      .range(from, from + PAGE_SIZE - 1);
-
-    if (error) throw error;
-    rows.push(...((data ?? []) as T[]));
-    if (!data || data.length < PAGE_SIZE) break;
-  }
-  return rows;
-}
-
 adminRoutes.post("/api/admin/delete-user", async (c) => {
   try {
     const auth = await requireAdmin(c);
     if (!auth.ok) {
       return c.json({ error: auth.error }, auth.status);
     }
-    const supabase = createAdminClient(c.env);
 
     const { searchQuery, limit = 50 } = await c.req.json();
     const pageLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+    const search =
+      typeof searchQuery === "string" && searchQuery.trim()
+        ? `%${searchQuery.trim().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`
+        : null;
 
-    let query = supabase
-      .from("profiles")
-      .select("id, username, avatar_url, created_at")
-      .order("created_at", { ascending: false })
-      .limit(pageLimit);
+    const { results } = await c.env.DB.prepare(
+      `SELECT p.id, p.username, p.avatar_url, p.created_at,
+         (SELECT count(*) FROM circuits WHERE user_id = p.id) AS circuitCount,
+         (SELECT COALESCE(sum(copy_count), 0) FROM circuits WHERE user_id = p.id) AS totalCopies,
+         (SELECT count(*) FROM circuit_comments WHERE user_id = p.id) AS commentCount,
+         (SELECT count(*) FROM favorites WHERE user_id = p.id) AS favoriteCount
+       FROM profiles p
+       WHERE ? IS NULL OR p.username LIKE ? ESCAPE '\'
+       ORDER BY p.created_at DESC
+       LIMIT ?`,
+    )
+      .bind(search, search, pageLimit)
+      .all();
 
-    if (typeof searchQuery === "string" && searchQuery.trim()) {
-      query = query.ilike("username", `%${searchQuery.trim()}%`);
-    }
-
-    const { data: profiles, error } = await query;
-    if (error) throw error;
-    if (!profiles || profiles.length === 0) {
-      return c.json({ users: [] });
-    }
-
-    // One paged query per table instead of several per user. The admin
-    // client sees private circuits too.
-    const userIds = profiles.map((profile) => profile.id as string);
-    const [circuits, comments, favorites] = await Promise.all([
-      fetchRowsForUsers<{ user_id: string; copy_count: number | null }>(
-        supabase,
-        "circuits",
-        "user_id, copy_count",
-        userIds,
-      ),
-      fetchRowsForUsers<{ user_id: string }>(
-        supabase,
-        "circuit_comments",
-        "user_id",
-        userIds,
-      ),
-      fetchRowsForUsers<{ user_id: string }>(
-        supabase,
-        "favorites",
-        "user_id",
-        userIds,
-      ),
-    ]);
-
-    const stats = new Map(
-      userIds.map((id) => [
-        id,
-        { circuitCount: 0, totalCopies: 0, commentCount: 0, favoriteCount: 0 },
-      ]),
-    );
-    for (const circuit of circuits) {
-      const userStats = stats.get(circuit.user_id);
-      if (!userStats) continue;
-      userStats.circuitCount++;
-      userStats.totalCopies += circuit.copy_count || 0;
-    }
-    for (const comment of comments) {
-      const userStats = stats.get(comment.user_id);
-      if (userStats) userStats.commentCount++;
-    }
-    for (const favorite of favorites) {
-      const userStats = stats.get(favorite.user_id);
-      if (userStats) userStats.favoriteCount++;
-    }
-
-    return c.json({
-      users: profiles.map((profile) => ({
-        id: profile.id,
-        username: profile.username,
-        avatar_url: profile.avatar_url,
-        created_at: profile.created_at,
-        ...stats.get(profile.id)!,
-      })),
-    });
+    return c.json({ users: results ?? [] });
   } catch (error: any) {
     console.error("Error searching users:", error);
     return c.json({ error: error.message || "Failed to search users" }, 500);
@@ -712,56 +593,61 @@ adminRoutes.post("/api/admin/delete-user", async (c) => {
 const RegenerateThumbnailSchema = z.object({
   circuitId: z.string().uuid("Invalid circuit ID format"),
   userId: z.string().uuid("Invalid user ID format"),
-  lightThumbBase64: z
-    .string()
-    .startsWith("data:image/", "Light thumbnail must be a data URL"),
-  darkThumbBase64: z
-    .string()
-    .startsWith("data:image/", "Dark thumbnail must be a data URL"),
 });
 
+/** multipart/form-data: circuitId, userId (owner), light (PNG), dark (PNG) */
 adminRoutes.post("/api/admin/regenerate-thumbnail", async (c) => {
   try {
     const auth = await requireAdmin(c);
     if (!auth.ok) return authErrorResponse(c, auth.status, auth.error);
-    const { user } = auth;
 
-    const adminSupabase = createAdminClient(c.env);
-    const body = await c.req.json();
-
-    const validationResult = RegenerateThumbnailSchema.safeParse(body);
-    if (!validationResult.success) {
-      const fieldErrors = validationResult.error.issues.map((issue) => ({
-        field: issue.path.join("."),
-        message: issue.message,
-      }));
+    const form = await c.req.formData().catch(() => null);
+    const validationResult = RegenerateThumbnailSchema.safeParse({
+      circuitId: form?.get("circuitId"),
+      userId: form?.get("userId"),
+    });
+    if (!form || !validationResult.success) {
       return errorResponse(
         c,
         ErrorCategory.VALIDATION,
         "Invalid input data",
-        JSON.stringify(fieldErrors, null, 2),
-        "Ensure circuitId and userId are valid UUIDs, and both thumbnails are base64-encoded data URLs",
+        validationResult.success
+          ? "Expected multipart/form-data"
+          : JSON.stringify(
+              validationResult.error.issues.map((issue) => ({
+                field: issue.path.join("."),
+                message: issue.message,
+              })),
+            ),
+        "Send circuitId and userId as UUIDs and both thumbnails as PNG files",
         400,
       );
     }
 
-    const { lightThumbBase64, darkThumbBase64 } = validationResult.data;
-    // Normalise ids: R2 keys are case-sensitive, Postgres uuids are not
+    // Normalise ids: R2 keys are case-sensitive
     const circuitId = validationResult.data.circuitId.toLowerCase();
     const userId = validationResult.data.userId.toLowerCase();
 
-    const { data: circuit, error: circuitError } = await adminSupabase
-      .from("circuits")
-      .select("id, user_id, thumbnail_version")
-      .eq("id", circuitId)
-      .single();
+    const images: { theme: "light" | "dark"; bytes: Uint8Array }[] = [];
+    for (const theme of ["light", "dark"] as const) {
+      const bytes = await readPngFile(form.get(theme));
+      if (typeof bytes === "string") {
+        return errorResponse(c, ErrorCategory.VALIDATION, `${theme}: ${bytes}`, undefined, undefined, 400);
+      }
+      images.push({ theme, bytes });
+    }
 
-    if (circuitError || !circuit) {
+    const circuit = await c.env.DB.prepare(
+      "SELECT id, user_id, thumbnail_version FROM circuits WHERE id = ?",
+    )
+      .bind(circuitId)
+      .first<{ id: string; user_id: string; thumbnail_version: number | null }>();
+    if (!circuit) {
       return errorResponse(
         c,
         ErrorCategory.NOT_FOUND,
         "Circuit not found",
-        circuitError?.message || `No circuit exists with ID: ${circuitId}`,
+        `No circuit exists with ID: ${circuitId}`,
         "Verify the circuit ID is correct and the circuit has not been deleted",
         404,
       );
@@ -779,134 +665,38 @@ adminRoutes.post("/api/admin/regenerate-thumbnail", async (c) => {
       );
     }
 
-    const storage = createCircuitStorage(c.env);
-
-    let reservation;
-    try {
-      reservation = await reserveThumbnailVersionWith(
-        {
-          admin: adminSupabase,
-          listCircuitThumbnails: (id) => storage.listCircuitThumbnails(id),
-        },
-        circuitId,
-        circuit.thumbnail_version,
-      );
-    } catch (error: any) {
-      throw new Error(
-        `[STORAGE] Could not allocate a thumbnail version: ${error.message}`,
-      );
-    }
-    if (!reservation.ok) {
-      if (reservation.reason === "not_found") {
-        return errorResponse(
-          c,
-          ErrorCategory.NOT_FOUND,
-          "Circuit not found",
-          `Circuit ${circuitId} was deleted during regeneration`,
-          undefined,
-          404,
-        );
-      }
+    const stored = await storeThumbnails(c.env, circuit, images, {
+      regeneratedBy: auth.user.id,
+      notes: "Admin regeneration",
+    });
+    if (!stored.ok) {
       return errorResponse(
         c,
-        ErrorCategory.CONFLICT,
-        "Version allocation failed",
-        reservation.reason === "exhausted"
+        stored.reason === "not_found" ? ErrorCategory.NOT_FOUND : ErrorCategory.CONFLICT,
+        stored.reason === "not_found" ? "Circuit not found" : "Version allocation failed",
+        stored.reason === "exhausted"
           ? "Thumbnail version limit reached"
           : "Unable to allocate thumbnail version due to concurrent updates",
         "Please try again in a moment",
-        409,
+        stored.reason === "not_found" ? 404 : 409,
       );
-    }
-    const version = reservation.version;
-
-    const uploadThumbnail = async (
-      base64Data: string,
-      theme: "light" | "dark",
-    ) => {
-      const base64String = base64Data.replace(/^data:image\/\w+;base64,/, "");
-      const bytes = Buffer.from(base64String, "base64");
-      try {
-        return await storage.uploadThumbnailObject(
-          circuitId,
-          version,
-          theme,
-          bytes,
-        );
-      } catch (error: any) {
-        throw new Error(
-          `[STORAGE] Failed to upload ${theme} thumbnail to R2: ${error.message}`,
-        );
-      }
-    };
-
-    const lightUrl = await uploadThumbnail(lightThumbBase64, "light");
-    const darkUrl = await uploadThumbnail(darkThumbBase64, "dark");
-
-    const { error: updateError } = await adminSupabase
-      .from("circuits")
-      .update({ thumbnail_light_url: lightUrl, thumbnail_dark_url: darkUrl })
-      .eq("id", circuitId);
-
-    if (updateError) {
-      console.error("Error updating circuit with thumbnail URLs:", updateError);
-      return errorResponse(
-        c,
-        ErrorCategory.DATABASE,
-        "Failed to update circuit record",
-        updateError.message,
-        "The thumbnails were uploaded but could not be linked to the circuit. Please try regenerating again.",
-        500,
-      );
-    }
-
-    // History is an audit trail; failures here don't fail the request
-    const historyError = await recordThumbnailHistoryWith(adminSupabase, {
-      circuitId,
-      version,
-      lightUrl,
-      darkUrl,
-      regeneratedBy: user.id,
-      notes: "Admin regeneration",
-    });
-    if (historyError) {
-      console.warn("Thumbnail history update failed (non-critical):", historyError);
     }
 
     return c.json({
       success: true,
-      lightUrl,
-      darkUrl,
-      version,
-      message: `Thumbnails uploaded successfully (v${version})`,
+      lightUrl: stored.urls.light,
+      darkUrl: stored.urls.dark,
+      version: stored.version,
+      message: `Thumbnails uploaded successfully (v${stored.version})`,
     });
   } catch (error: any) {
     console.error("Error in regenerate thumbnail endpoint:", error);
-
-    let category = ErrorCategory.INTERNAL;
-    let suggestion =
-      "Please try again or contact support if the problem persists";
-    if (error.message?.includes("[STORAGE]")) {
-      category = ErrorCategory.STORAGE;
-      suggestion = "Check storage quota and permissions, then try again";
-    } else if (
-      error.message?.includes("timeout") ||
-      error.message?.includes("ETIMEDOUT")
-    ) {
-      category = ErrorCategory.TIMEOUT;
-      suggestion =
-        "The operation took too long. Try reducing the image size or try again later";
-    } else if (error.message?.includes("JSON")) {
-      category = ErrorCategory.VALIDATION;
-      suggestion = "Ensure the request body is valid JSON with required fields";
-    }
-
     return errorResponse(
       c,
-      category,
+      ErrorCategory.STORAGE,
       "Thumbnail regeneration failed",
       error.message,
-      suggestion,
+      "Check storage quota and permissions, then try again",
       500,
     );
   }
@@ -916,62 +706,132 @@ adminRoutes.get("/api/admin/regenerate-thumbnail", (c) =>
   c.json({
     endpoint: "POST /api/admin/regenerate-thumbnail",
     description: "Regenerate thumbnails for a circuit (admin only)",
-    authentication: "Bearer token in Authorization header",
-    request_format: {
+    authentication: "Admin session",
+    request_format: "multipart/form-data",
+    fields: {
       circuitId: "string (UUID)",
       userId: "string (UUID) - owner of the circuit",
-      lightThumbBase64: "string (base64 encoded PNG)",
-      darkThumbBase64: "string (base64 encoded PNG)",
+      light: "PNG file",
+      dark: "PNG file",
     },
   }),
 );
 
 // ---------------------------------------------------------------------------
-// POST /api/admin/sync-stats
+// GET /api/admin/importer-circuits (thumbnail regenerator)
 // ---------------------------------------------------------------------------
 
-adminRoutes.post("/api/admin/sync-stats", async (c) => {
-  try {
-    const auth = await requireAdmin(c);
-    if (!auth.ok) {
-      return c.json({ error: auth.error }, auth.status);
-    }
+/**
+ * The importer's circuits that still have a schematic (not delisted), with
+ * thumbnail counts. `missing=1` lists only those without both thumbnails.
+ */
+adminRoutes.get("/api/admin/importer-circuits", async (c) => {
+  const auth = await requireAdmin(c);
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status);
 
-    const supabase = createAdminClient(c.env);
-
-    // sync_global_stats is only executable by the service role
-    const { error: syncError } = await supabase.rpc("sync_global_stats");
-    if (syncError) {
-      console.error("Error syncing global stats:", syncError);
-      throw syncError;
-    }
-
-    const { data: updatedStats, error: fetchError } = await supabase
-      .from("global_stats")
-      .select("*")
-      .eq("id", 1)
-      .single();
-    if (fetchError) {
-      console.error("Error fetching updated stats:", fetchError);
-      throw fetchError;
-    }
-
-    return c.json({
-      success: true,
-      message: "Global stats synchronized successfully",
-      stats: updatedStats,
-    });
-  } catch (error: any) {
-    console.error("Error in sync-stats:", error);
-    return c.json({ error: error.message || "Failed to sync stats" }, 500);
+  const db = c.env.DB;
+  const ownerId = await importerId(db);
+  if (!ownerId) {
+    return c.json({ circuits: [], total: 0, withThumbnails: 0, withoutThumbnails: 0 });
   }
+  const limit = Math.min(Math.max(parseInt(c.req.query("limit") || "100", 10) || 100, 1), 1000);
+  const offset = Math.max(parseInt(c.req.query("offset") || "0", 10) || 0, 0);
+  const missingOnly = c.req.query("missing") === "1";
+  const base = "user_id = ? AND status <> 'delisted'";
+  const missing = "(thumbnail_light_url IS NULL OR thumbnail_dark_url IS NULL)";
+
+  const [list, counts] = await db.batch([
+    db
+      .prepare(
+        `SELECT id, slug, title, user_id, thumbnail_light_url, thumbnail_dark_url, thumbnail_version
+         FROM circuits WHERE ${base}${missingOnly ? ` AND ${missing}` : ""}
+         ORDER BY created_at DESC, id LIMIT ? OFFSET ?`,
+      )
+      .bind(ownerId, limit, offset),
+    db
+      .prepare(
+        `SELECT count(*) AS total, sum(CASE WHEN ${missing} THEN 1 ELSE 0 END) AS without
+         FROM circuits WHERE ${base}`,
+      )
+      .bind(ownerId),
+  ]);
+  const totals = counts.results[0] as { total: number; without: number | null };
+  return c.json({
+    circuits: list.results,
+    total: totals.total,
+    withThumbnails: totals.total - (totals.without ?? 0),
+    withoutThumbnails: totals.without ?? 0,
+  });
 });
 
 // ---------------------------------------------------------------------------
-// /api/admin/update-flag
+// Stats (computed; there is no global_stats table any more)
 // ---------------------------------------------------------------------------
 
-const FLAG_STATUSES = ["pending", "reviewed", "resolved", "dismissed"];
+adminRoutes.get("/api/admin/stats", async (c) => {
+  const auth = await requireAdmin(c);
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+  return c.json({ stats: await computeGlobalStats(c.env.DB) });
+});
+
+/** Kept for the admin page's "Sync" button: stats are always current now. */
+adminRoutes.post("/api/admin/sync-stats", async (c) => {
+  const auth = await requireAdmin(c);
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+  return c.json({
+    success: true,
+    message: "Global stats synchronized successfully",
+    stats: await computeGlobalStats(c.env.DB),
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Flags
+// ---------------------------------------------------------------------------
+
+adminRoutes.get("/api/admin/flags", async (c) => {
+  const auth = await requireAdmin(c);
+  if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+  const { results } = await c.env.DB.prepare(
+    `SELECT f.id, f.circuit_id, f.reason, f.details, f.status, f.created_at,
+            c.slug AS circuit_slug, c.title AS circuit_title,
+            p.username AS owner_username
+     FROM circuit_flags f
+     LEFT JOIN circuits c ON c.id = f.circuit_id
+     LEFT JOIN profiles p ON p.id = c.user_id
+     ORDER BY f.created_at DESC`,
+  ).all<{
+    id: string;
+    circuit_id: string;
+    reason: string;
+    details: string | null;
+    status: string;
+    created_at: string;
+    circuit_slug: string | null;
+    circuit_title: string | null;
+    owner_username: string | null;
+  }>();
+  return c.json({
+    flags: (results ?? []).map((f) => ({
+      id: f.id,
+      circuit_id: f.circuit_id,
+      reason: f.reason,
+      details: f.details,
+      status: f.status,
+      created_at: f.created_at,
+      circuit: f.circuit_slug
+        ? {
+            id: f.circuit_id,
+            slug: f.circuit_slug,
+            title: f.circuit_title,
+            user: f.owner_username ? { username: f.owner_username } : null,
+          }
+        : null,
+    })),
+  });
+});
+
+const FLAG_STATUSES = ["pending", "reviewed", "resolved", "dismissed", "actioned"];
 
 adminRoutes.put("/api/admin/update-flag", async (c) => {
   try {
@@ -993,23 +853,13 @@ adminRoutes.put("/api/admin/update-flag", async (c) => {
       );
     }
 
-    const { error } = await createAdminClient(c.env)
-      .from("circuit_flags")
-      .update({
-        status,
-        reviewed_by: auth.user.id,
-        reviewed_at: new Date().toISOString(),
-        admin_notes: adminNotes || null,
-      })
-      .eq("id", flagId);
-
-    if (error) {
-      console.error("Error updating flag:", error);
-      return c.json(
-        { error: "Failed to update flag", details: error.message },
-        500,
-      );
-    }
+    await c.env.DB.prepare(
+      `UPDATE circuit_flags
+       SET status = ?, reviewed_by = ?, reviewed_at = ?, admin_notes = ?
+       WHERE id = ?`,
+    )
+      .bind(status, auth.user.id, nowIso(), adminNotes || null, String(flagId))
+      .run();
 
     return c.json({ success: true, message: "Flag updated successfully" });
   } catch (error: any) {
@@ -1025,10 +875,10 @@ adminRoutes.get("/api/admin/update-flag", (c) =>
   c.json({
     endpoint: "PUT /api/admin/update-flag",
     description: "Update flag status (admin only)",
-    authentication: "Bearer token in Authorization header",
+    authentication: "Admin session",
     request_format: {
       flagId: "string (UUID)",
-      status: "string (pending | reviewed | resolved | dismissed)",
+      status: "string (pending | reviewed | resolved | dismissed | actioned)",
       adminNotes: "string (optional)",
     },
   }),

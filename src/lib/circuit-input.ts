@@ -41,6 +41,15 @@ export const CreateCircuitSchema = z
     license: z.enum(LICENSES),
     is_public: z.boolean().default(true),
     sheet_size: z.enum(SHEET_SIZE_VALUES).nullable().default(null),
+    /**
+     * Paper size the browser detected for the schematic (used when
+     * sheet_size is null), so the server needn't parse it.
+     */
+    paper_size: z.enum(SHEET_SIZE_VALUES).nullable().default(null),
+    /** Stats from the browser's parse (display only). */
+    component_count: z.number().int().min(0).max(1_000_000).default(0),
+    wire_count: z.number().int().min(0).max(1_000_000).default(0),
+    net_count: z.number().int().min(0).max(1_000_000).default(0),
     raw_sexpr: z
       .string()
       .min(1, "raw_sexpr is required")

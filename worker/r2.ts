@@ -1,9 +1,9 @@
 /**
  * Circuit files in R2 via the SCHEMATICS_BUCKET binding (no access keys).
  *
- * Port of src/lib/r2-schematic.ts: same keys, content types, cache headers
- * and public URLs (`${R2_PUBLIC_URL}/<key>`). Key layout and schematic
- * processing are shared through src/lib/r2-keys.ts.
+ * Keys, content types, cache headers and public URLs
+ * (`${R2_PUBLIC_URL}/<key>`) are shared with the scripts through
+ * src/lib/r2-keys.ts.
  */
 
 import {
@@ -11,6 +11,7 @@ import {
   SCHEMATIC_CONTENT_TYPE,
   THUMBNAIL_CONTENT_TYPE,
   getSchematicKey,
+  getSourceKey,
   getThumbnailKey,
   listCircuitThumbnailsWith,
   processSchematicForR2,
@@ -28,6 +29,9 @@ export interface CircuitStorage {
   uploadSchematic(circuitId: string, processed: string): Promise<string>;
   processAndUploadSchematic(options: ProcessSchematicOptions): Promise<string>;
   deleteSchematic(circuitId: string): Promise<void>;
+  /** Store the original upload at sources/<id>.kicad_sch. */
+  uploadSource(circuitId: string, raw: string): Promise<void>;
+  getSource(circuitId: string): Promise<R2ObjectBody | null>;
   schematicExists(circuitId: string): Promise<boolean>;
   listKeys(prefix: string): Promise<string[]>;
   listCircuitThumbnails(
@@ -114,6 +118,19 @@ export function createCircuitStorage(
       await bucket.delete(getSchematicKey(circuitId));
     },
 
+    async uploadSource(circuitId, raw) {
+      await bucket.put(getSourceKey(circuitId), raw, {
+        httpMetadata: {
+          contentType: SCHEMATIC_CONTENT_TYPE,
+          cacheControl: "private, no-store",
+        },
+      });
+    },
+
+    getSource(circuitId) {
+      return bucket.get(getSourceKey(circuitId));
+    },
+
     async schematicExists(circuitId) {
       try {
         return (await bucket.head(getSchematicKey(circuitId))) !== null;
@@ -134,15 +151,20 @@ export function createCircuitStorage(
     },
 
     /**
-     * Delete every R2 object belonging to a circuit: its schematic and all of
-     * its thumbnails, in both the current and legacy key layouts.
+     * Delete every R2 object belonging to a circuit: its schematic, its
+     * original upload and all of its thumbnails, in both the current and
+     * legacy key layouts.
      */
     async deleteCircuitFiles(circuitId) {
       const id = circuitId.toLowerCase();
       const thumbnails = await listCircuitThumbnails(id, {
         includeUppercase: true,
       });
-      const keys = [getSchematicKey(id), ...thumbnails.map((t) => t.key)];
+      const keys = [
+        getSchematicKey(id),
+        getSourceKey(id),
+        ...thumbnails.map((t) => t.key),
+      ];
       const { failed } = await deleteKeys(keys);
       if (failed > 0) {
         throw new Error(
