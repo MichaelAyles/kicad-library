@@ -1,8 +1,8 @@
 /**
  * Authorization rules that used to be Row Level Security policies. Pure
- * functions, so they are unit-tested on their own (test/worker/authz.test.ts).
+ * functions, unit-tested in test/worker/routes.test.ts.
  *
- * Old RLS (supabase/setup.sql)        ->  here
+ * Old Supabase RLS policy            ->  here
  * circuits SELECT: public or owner    ->  circuitReadAccess
  * circuits UPDATE/DELETE: owner       ->  canEditCircuit
  * favorites / likes: own rows only    ->  routes use the session user id

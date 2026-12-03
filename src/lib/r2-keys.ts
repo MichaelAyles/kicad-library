@@ -1,6 +1,6 @@
 /**
- * R2 key layout and schematic processing, shared by the Next routes
- * (r2-schematic.ts, AWS SDK) and the API worker (R2 binding).
+ * R2 key layout and schematic processing, shared by the API worker, the
+ * scripts and the browser.
  *
  * Pure functions only: no storage client, no environment access.
  */
