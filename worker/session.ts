@@ -171,6 +171,12 @@ export async function deleteSession(db: D1Database, idHash: string) {
   await db.prepare("DELETE FROM sessions WHERE id_hash = ?").bind(idHash).run();
 }
 
+/** Delete the session a cookie token names, if it looks like one of ours. */
+export async function deleteSessionByToken(db: D1Database, token: string | null) {
+  if (!token || !TOKEN_RE.test(token)) return;
+  await deleteSession(db, await sha256Hex(token));
+}
+
 /** Seconds until an ISO timestamp (for Max-Age). */
 export function secondsUntil(iso: string, now = Date.now()): number {
   return Math.floor((Date.parse(iso) - now) / 1000);

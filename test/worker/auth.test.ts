@@ -81,7 +81,7 @@ function stubWorkos(user: WorkosUser, status = 200) {
 }
 
 /** Run /api/auth/login, then the callback with the state it set. */
-async function signInThroughCallback(returnTo = "/upload") {
+async function signInThroughCallback(returnTo = "/upload", extraCookie?: string) {
   const login = await app.request(
     url(`/api/auth/login?returnTo=${encodeURIComponent(returnTo)}`),
     req("GET"),
@@ -94,7 +94,7 @@ async function signInThroughCallback(returnTo = "/upload") {
 
   return app.request(
     url(`/api/auth/callback?code=the-code&state=${state}`),
-    req("GET", undefined, { cookie: stateCookie }),
+    req("GET", undefined, { cookie: extraCookie ? `${stateCookie}; ${extraCookie}` : stateCookie }),
     env,
   );
 }
@@ -106,6 +106,41 @@ function sessionTokenFrom(res: Response): string | null {
   }
   return null;
 }
+
+describe("session revocation", () => {
+  it("signs a user out everywhere when their role changes", async () => {
+    addUser(env, ALICE, "alice", { email: "alice@example.com" });
+    addUser(env, ADMIN, "owner", { role: "admin", email: "owner@example.com" });
+    const a1 = await createSession(env.DB, ALICE, null);
+    const a2 = await createSession(env.DB, ALICE, null);
+    const o = await createSession(env.DB, ADMIN, null);
+
+    // Unrelated column changes keep sessions
+    env.DB.sqlite.prepare("UPDATE users_auth SET last_sign_in_at = datetime('now') WHERE user_id = ?").run(ALICE);
+    env.DB.sqlite.prepare("UPDATE users_auth SET role = 'user' WHERE user_id = ?").run(ALICE);
+    expect(await getSession(env.DB, a1.token)).not.toBeNull();
+
+    env.DB.sqlite.prepare("UPDATE users_auth SET role = 'admin' WHERE user_id = ?").run(ALICE);
+    expect(await getSession(env.DB, a1.token)).toBeNull();
+    expect(await getSession(env.DB, a2.token)).toBeNull();
+    expect(await getSession(env.DB, o.token)).not.toBeNull();
+
+    env.DB.sqlite.prepare("UPDATE users_auth SET role = 'user' WHERE user_id = ?").run(ADMIN);
+    expect(await getSession(env.DB, o.token)).toBeNull();
+  });
+
+  it("signs a user out when their account or sign-in link is deleted", async () => {
+    addUser(env, ALICE, "alice", { email: "alice@example.com" });
+    addUser(env, ADMIN, "owner", { role: "admin", email: "owner@example.com" });
+    const a = await createSession(env.DB, ALICE, null);
+    const o = await createSession(env.DB, ADMIN, null);
+    env.DB.sqlite.prepare("DELETE FROM users_auth WHERE user_id = ?").run(ALICE);
+    expect(await getSession(env.DB, a.token)).toBeNull();
+    env.DB.sqlite.prepare("DELETE FROM profiles WHERE id = ?").run(ADMIN);
+    expect(await getSession(env.DB, o.token)).toBeNull();
+    expect(env.DB.sqlite.prepare("SELECT count(*) AS n FROM sessions").get()).toEqual({ n: 0 });
+  });
+});
 
 describe("sessions", () => {
   it("stores only a hash and expires after 30 days", async () => {
@@ -141,8 +176,9 @@ describe("sessions", () => {
     addUser(env, ADMIN, "admin", { role: "admin" });
     const { token } = await createSession(env.DB, ADMIN, null);
     expect((await getSession(env.DB, token))!.isAdmin).toBe(true);
+    // A demotion ends the session outright (see "session revocation")
     env.DB.sqlite.prepare("UPDATE users_auth SET role = 'user'").run();
-    expect((await getSession(env.DB, token))!.isAdmin).toBe(false);
+    expect(await getSession(env.DB, token)).toBeNull();
   });
 });
 
@@ -233,6 +269,20 @@ describe("GET /api/auth/callback", () => {
     const token = sessionTokenFrom(res)!;
     expect((await getSession(env.DB, token))!).toMatchObject({ userId: ADMIN, isAdmin: true });
     expect(env.DB.sqlite.prepare("SELECT count(*) AS n FROM profiles").get()).toEqual({ n: 1 });
+  });
+
+  it("ends the session the browser already had before opening a new one", async () => {
+    addUser(env, ALICE, "alice");
+    const old = await sessionCookie(env, ALICE);
+    const oldToken = old.split("=")[1];
+    stubWorkos(workosUser({ email: "bob@example.com" }));
+    const res = await signInThroughCallback("/", old);
+    expect(res.status).toBe(302);
+    expect(await getSession(env.DB, oldToken)).toBeNull();
+    const fresh = sessionTokenFrom(res)!;
+    expect(fresh).not.toBe(oldToken);
+    expect(await getSession(env.DB, fresh)).not.toBeNull();
+    expect(env.DB.sqlite.prepare("SELECT count(*) AS n FROM sessions").get()).toEqual({ n: 1 });
   });
 
   it("rejects a state mismatch without calling WorkOS", async () => {

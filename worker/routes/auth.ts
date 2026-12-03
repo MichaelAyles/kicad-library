@@ -21,6 +21,7 @@ import {
   clearCookie,
   createSession,
   deleteSession,
+  deleteSessionByToken,
   getSession,
   hostCookie,
   randomToken,
@@ -171,6 +172,9 @@ authRoutes.get("/api/auth/callback", async (c) => {
       userAgent: c.req.header("User-Agent") ?? undefined,
     });
     const linked = await linkWorkosUser(c.env.DB, auth.user);
+    // Replace, don't pile up: end the session this browser already had (it
+    // may even be someone else's on a shared machine)
+    await deleteSessionByToken(c.env.DB, readCookie(c.req.header("Cookie"), SESSION_COOKIE));
     const session = await createSession(c.env.DB, linked.profileId, auth.sessionId);
 
     const headers = new Headers({
