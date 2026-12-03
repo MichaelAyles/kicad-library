@@ -336,8 +336,8 @@ The curated seed parts are published with:
 npm run seed:import -- --part <folder>|--all [--execute] [--preview <dir>] [--local [--persist-to <dir>]]
 ```
 
-It needs the `circuitsnips-importer` profile, or a `SEED_OWNER` profile, to
-exist. (Users can't take that name: it is reserved.) Originals go to the
+Seed parts are owned by `MikeAyles` (override with `SEED_OWNER`); that
+profile must exist. Originals go to the
 private bucket (`R2_SOURCES_BUCKET_NAME`, default `circuitsnips-sources`);
 processed schematics of non-public parts go there too.
 

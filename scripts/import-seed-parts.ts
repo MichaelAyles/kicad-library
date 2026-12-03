@@ -42,7 +42,7 @@
  * (`npx wrangler login`), or CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID
  * with D1 Edit and R2 write on the account. No .env.local is needed.
  * Optional environment:
- *   SEED_OWNER      username owning the circuits (default circuitsnips-importer;
+ *   SEED_OWNER      username owning the circuits (default MikeAyles;
  *                   the profile must exist)
  *   D1_DATABASE     default circuitsnips
  *   R2_BUCKET_NAME  default circuitsnips
@@ -336,7 +336,7 @@ async function main() {
   const remote = PREVIEW ? null : connect();
   let ownerId = "";
   if (remote) {
-    const owner = process.env.SEED_OWNER || "circuitsnips-importer";
+    const owner = process.env.SEED_OWNER || "MikeAyles";
     const [profile] = await remote.query<{ id: string }>(
       "SELECT id FROM profiles WHERE username = ?",
       [owner],
