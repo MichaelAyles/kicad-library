@@ -68,7 +68,7 @@ function fixture(): ExportData {
         search_vector: "'ldo':1",
         file_path: null,
       },
-      { id: C_PRIVATE, slug: "secret", title: "Secret", description: null, user_id: BOB, tags: "{a,\"b c\"}", is_public: false, sheet_size: "A3" },
+      { id: C_PRIVATE, slug: "secret", title: "Secret", description: null, user_id: BOB, tags: "{a,\"b c\"}", is_public: false, sheet_size: "A3", schematic_r2_url: "https://r2.example/schematics/secret.kicad_sch" },
       {
         id: C_DELISTED,
         slug: "Scraped Thing",
@@ -170,6 +170,11 @@ describe("generateImport", () => {
     });
     expect(report.circuits).toEqual({ public: 3, private: 1, delisted: 1 });
     expect(report.delistedIds).toEqual([C_DELISTED]);
+    expect(report.privateIds).toEqual([C_PRIVATE]);
+    // Non-public circuits never point at the public bucket
+    expect(
+      db.prepare("SELECT schematic_r2_url AS u FROM circuits WHERE id = ?").get(C_PRIVATE),
+    ).toEqual({ u: null });
 
     // Counters come from the imported rows, not the export, and aren't doubled
     const pub = db.prepare("SELECT * FROM circuits WHERE id = ?").get(C_PUBLIC) as Record<string, unknown>;

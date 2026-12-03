@@ -96,6 +96,8 @@ export interface ImportReport {
   circuitsWithoutSource: string[];
   /** Ids of the delisted circuits (for delete-delisted-schematics.ts). */
   delistedIds: string[];
+  /** Ids of the private circuits (their schematics move to the private bucket). */
+  privateIds: string[];
   warnings: string[];
 }
 
@@ -364,6 +366,7 @@ export function generateImport(data: ExportData, options: GenerateOptions): Gene
   const sources: { id: string; content: string }[] = [];
   const circuitsWithoutSource: string[] = [];
   const delistedIds: string[] = [];
+  const privateIds: string[] = [];
   let skippedDelistedSources = 0;
   for (const c of data.circuits) {
     const cid = id(c.id);
@@ -386,6 +389,7 @@ export function generateImport(data: ExportData, options: GenerateOptions): Gene
     const status = circuitStatus(c, rule);
     statusCounts[status]++;
     if (status === "delisted") delistedIds.push(cid);
+    if (status === "private") privateIds.push(cid);
 
     let batch = id(c.batch_import_id);
     if (batch && !batchIds.has(batch)) {
@@ -441,7 +445,9 @@ export function generateImport(data: ExportData, options: GenerateOptions): Gene
       status,
       sheet,
       paper,
-      text(c.schematic_r2_url),
+      // Only public circuits point at the public bucket; the others' files
+      // are moved or deleted by delete-delisted-schematics.ts
+      status === "public" ? text(c.schematic_r2_url) : null,
       text(c.thumbnail_light_url),
       text(c.thumbnail_dark_url),
       int(c.thumbnail_version),
@@ -698,6 +704,7 @@ export function generateImport(data: ExportData, options: GenerateOptions): Gene
       },
       circuitsWithoutSource,
       delistedIds,
+      privateIds,
       warnings,
     },
   };
