@@ -8,8 +8,7 @@ import { useTheme } from "next-themes";
 import { Header } from "@/components/Header";
 import { Footer } from "@/components/Footer";
 import { useAuth } from "@/hooks/useAuth";
-import { createClient } from "@/lib/supabase/client";
-import { isAdmin } from "@/lib/admin";
+import { loginPath } from "@/lib/auth";
 import { toR2ThumbnailUrl } from "@/lib/thumbnail-url";
 import {
   User as UserIcon,
@@ -31,6 +30,17 @@ interface UserStats {
   circuitsUploaded: number;
   totalCopies: number;
   totalFavorites: number;
+}
+
+interface ProfileData {
+  id: string;
+  username: string;
+  avatar_url: string | null;
+  bio: string | null;
+  website: string | null;
+  github_url: string | null;
+  created_at: string;
+  full_name?: string | null;
 }
 
 interface Circuit {
@@ -70,161 +80,65 @@ function ProfileContent() {
   const searchParams = useSearchParams();
   const { user, isLoading: authLoading } = useAuth();
   const { resolvedTheme } = useTheme();
-  const [profileUser, setProfileUser] = useState<any>(null);
+  const [profileUser, setProfileUser] = useState<ProfileData | null>(null);
   const [stats, setStats] = useState<UserStats | null>(null);
   const [circuits, setCircuits] = useState<Circuit[]>([]);
   const [isLoadingStats, setIsLoadingStats] = useState(true);
   const [isLoadingCircuits, setIsLoadingCircuits] = useState(true);
-  const [isUserAdmin, setIsUserAdmin] = useState(false);
   const [isViewingOwnProfile, setIsViewingOwnProfile] = useState(true);
-  const supabase = createClient();
 
   // Get username from query params or use logged-in user
   const usernameParam = searchParams.get("user");
 
-  // Load the profile user (either from query param or logged-in user)
+  // Load the profile (someone else's via ?user=, or your own), its stats and
+  // recent circuits. The API only counts circuits the viewer may see.
   useEffect(() => {
-    const loadProfileUser = async () => {
-      if (usernameParam) {
-        // Viewing someone else's profile
-        const { data, error } = await supabase
-          .from("profiles")
-          .select("*")
-          .eq("username", usernameParam)
-          .single();
+    if (!usernameParam && authLoading) return;
+    if (!usernameParam && !user) {
+      router.push(loginPath());
+      return;
+    }
+    let cancelled = false;
 
-        if (error || !data) {
-          // User not found, redirect to 404 or own profile
+    (async () => {
+      const path = usernameParam
+        ? `/api/profiles/${encodeURIComponent(usernameParam)}`
+        : "/api/me/profile";
+      try {
+        const res = await fetch(path, { cache: "no-store" });
+        if (cancelled) return;
+        if (res.status === 404 && usernameParam) {
+          // User not found: show your own profile instead
           router.push("/profile");
           return;
         }
-
-        setProfileUser(data);
-        setIsViewingOwnProfile(user?.id === data.id);
-      } else {
-        // Viewing own profile
-        if (!authLoading && !user) {
-          router.push("/login");
-          return;
-        }
-        if (user) {
-          const { data, error } = await supabase
-            .from("profiles")
-            .select("*")
-            .eq("id", user.id)
-            .single();
-
-          if (data) {
-            setProfileUser(data);
-            setIsViewingOwnProfile(true);
-          }
-        }
-      }
-    };
-
-    loadProfileUser();
-  }, [usernameParam, user, authLoading, router, supabase]);
-
-  // Check if user is admin
-  useEffect(() => {
-    const checkAdminStatus = async () => {
-      if (user) {
-        const adminStatus = await isAdmin(user);
-        setIsUserAdmin(adminStatus);
-      }
-    };
-    checkAdminStatus();
-  }, [user]);
-
-  // Load user statistics
-  useEffect(() => {
-    const loadUserStats = async () => {
-      if (!profileUser) return;
-
-      try {
-        // Get circuit count using count query (not limited to 1000)
-        const { count: circuitCount, error: countError } = await supabase
-          .from("circuits")
-          .select("*", { count: "exact", head: true })
-          .eq("user_id", profileUser.id);
-
-        if (countError) throw countError;
-
-        // Fetch all circuits in batches to calculate total copies and favorites
-        let allCircuits: Array<{ copy_count: number; favorite_count: number }> =
-          [];
-        let hasMore = true;
-        let offset = 0;
-        const batchSize = 1000;
-
-        while (hasMore) {
-          const { data: batch, error: batchError } = await supabase
-            .from("circuits")
-            .select("copy_count, favorite_count")
-            .eq("user_id", profileUser.id)
-            .range(offset, offset + batchSize - 1);
-
-          if (batchError) throw batchError;
-
-          if (batch && batch.length > 0) {
-            allCircuits.push(...batch);
-            offset += batchSize;
-            if (batch.length < batchSize) hasMore = false;
-          } else {
-            hasMore = false;
-          }
-        }
-
-        const stats: UserStats = {
-          circuitsUploaded: circuitCount || 0,
-          totalCopies: allCircuits.reduce(
-            (sum, c) => sum + (c.copy_count || 0),
-            0,
-          ),
-          totalFavorites: allCircuits.reduce(
-            (sum, c) => sum + (c.favorite_count || 0),
-            0,
-          ),
+        if (!res.ok) throw new Error(`Failed to load profile (${res.status})`);
+        const data = (await res.json()) as {
+          profile: ProfileData;
+          stats: UserStats;
+          circuits: Circuit[];
         };
-
-        setStats(stats);
+        if (cancelled) return;
+        setProfileUser(data.profile);
+        setIsViewingOwnProfile(user?.id === data.profile.id);
+        setStats(data.stats);
+        setCircuits(data.circuits ?? []);
       } catch (error) {
-        console.error("Error loading user stats:", error);
+        console.error("Error loading profile:", error);
       } finally {
-        setIsLoadingStats(false);
+        if (!cancelled) {
+          setIsLoadingStats(false);
+          setIsLoadingCircuits(false);
+        }
       }
+    })();
+
+    return () => {
+      cancelled = true;
     };
+  }, [usernameParam, user, authLoading, router]);
 
-    loadUserStats();
-  }, [profileUser, supabase]);
-
-  // Load user's uploaded circuits
-  useEffect(() => {
-    const loadCircuits = async () => {
-      if (!profileUser) return;
-
-      try {
-        const { data, error } = await supabase
-          .from("circuits")
-          .select(
-            "id, slug, title, description, view_count, copy_count, favorite_count, created_at, thumbnail_light_url, thumbnail_dark_url",
-          )
-          .eq("user_id", profileUser.id)
-          .order("created_at", { ascending: false })
-          .limit(10);
-
-        if (error) throw error;
-
-        setCircuits(data || []);
-      } catch (error) {
-        console.error("Error loading circuits:", error);
-      } finally {
-        setIsLoadingCircuits(false);
-      }
-    };
-
-    loadCircuits();
-  }, [profileUser, supabase]);
+  const isUserAdmin = user?.isAdmin === true;
 
   if (authLoading || !profileUser) {
     return (

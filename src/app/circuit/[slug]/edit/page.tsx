@@ -17,11 +17,14 @@ import { Header } from "@/components/Header";
 import { Footer } from "@/components/Footer";
 import { KiCanvas } from "@/components/KiCanvas";
 import { MarkdownEditor } from "@/components/MarkdownEditor";
-import { getCircuitBySlug, type Circuit } from "@/lib/circuits";
+import {
+  CircuitGoneError,
+  getCircuitBySlug,
+  getCircuitSource,
+  type Circuit,
+} from "@/lib/circuits";
 import { useAuth } from "@/hooks/useAuth";
-import { isAdmin } from "@/lib/admin";
 import { captureThumbnails, uploadThumbnailsToR2 } from "@/lib/thumbnail";
-import { createClient } from "@/lib/supabase/client";
 import {
   wrapSnippetToFullFile,
   isClipboardSnippet,
@@ -29,7 +32,6 @@ import {
   selectSheetSize,
   type SheetSize,
 } from "@/lib/kicad-parser";
-import { apiFetch } from "@/lib/api-fetch";
 import { useRouteSlug } from "@/lib/route-slug";
 
 const LICENSES = [
@@ -68,7 +70,6 @@ export default function EditCircuitPage() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [isUserAdmin, setIsUserAdmin] = useState(false);
 
   // Thumbnail regeneration state
   const [isRegeneratingThumbnails, setIsRegeneratingThumbnails] =
@@ -97,16 +98,7 @@ export default function EditCircuitPage() {
   const [isPublic, setIsPublic] = useState(true);
   const [sheetSize, setSheetSize] = useState<SheetSize | null>(null);
 
-  // Check if user is admin
-  useEffect(() => {
-    const checkAdminStatus = async () => {
-      if (user) {
-        const adminStatus = await isAdmin(user);
-        setIsUserAdmin(adminStatus);
-      }
-    };
-    checkAdminStatus();
-  }, [user]);
+  const isUserAdmin = user?.isAdmin === true;
 
   // Load circuit data
   useEffect(() => {
@@ -120,7 +112,8 @@ export default function EditCircuitPage() {
       setError(null);
 
       try {
-        const circuitData = await getCircuitBySlug(slug);
+        const lookup = await getCircuitBySlug(slug);
+        const circuitData = lookup?.circuit;
 
         if (!circuitData) {
           setError("Circuit not found");
@@ -129,16 +122,8 @@ export default function EditCircuitPage() {
         }
 
         // Check if user is the owner or admin
-        const userIsAdmin = user ? await isAdmin(user) : false;
+        const userIsAdmin = user?.isAdmin === true;
         const isOwner = user?.id === circuitData.user_id;
-
-        console.log("Edit permission check:", {
-          hasUser: !!user,
-          userId: user?.id,
-          circuitUserId: circuitData.user_id,
-          isOwner,
-          isAdmin: userIsAdmin,
-        });
 
         if (!user || (!isOwner && !userIsAdmin)) {
           setError("You don't have permission to edit this circuit");
@@ -156,7 +141,9 @@ export default function EditCircuitPage() {
         setSheetSize((circuitData.sheet_size as SheetSize) || null);
         setIsLoading(false);
       } catch (err) {
-        console.error("Failed to load circuit:", err);
+        if (!(err instanceof CircuitGoneError)) {
+          console.error("Failed to load circuit:", err);
+        }
         setError(err instanceof Error ? err.message : "Failed to load circuit");
         setIsLoading(false);
       }
@@ -214,7 +201,7 @@ export default function EditCircuitPage() {
     setError(null);
 
     try {
-      const response = await apiFetch(`/api/circuits/${circuit.id}`, {
+      const response = await fetch(`/api/circuits/${circuit.id}`, {
         method: "PUT",
         headers: {
           "Content-Type": "application/json",
@@ -251,7 +238,7 @@ export default function EditCircuitPage() {
     setError(null);
 
     try {
-      const response = await apiFetch(`/api/circuits/${circuit.id}`, {
+      const response = await fetch(`/api/circuits/${circuit.id}`, {
         method: "DELETE",
       });
 
@@ -277,17 +264,18 @@ export default function EditCircuitPage() {
     setError(null);
 
     try {
-      // Create preview URL from raw sexpr
-      let fullFile = circuit.raw_sexpr;
-      if (isClipboardSnippet(circuit.raw_sexpr)) {
+      // Build the preview from the original upload
+      const rawSexpr = await getCircuitSource(circuit.id);
+      let fullFile = rawSexpr;
+      if (isClipboardSnippet(rawSexpr)) {
         // Calculate the appropriate sheet size based on bounding box
-        const validation = validateSExpression(circuit.raw_sexpr);
+        const validation = validateSExpression(rawSexpr);
         const paperSize =
           validation.valid && validation.metadata
             ? selectSheetSize(validation.metadata.boundingBox).size
             : "A4";
 
-        fullFile = wrapSnippetToFullFile(circuit.raw_sexpr, {
+        fullFile = wrapSnippetToFullFile(rawSexpr, {
           title: circuit.title,
           uuid: circuit.id,
           paperSize,
@@ -342,7 +330,7 @@ export default function EditCircuitPage() {
       // revalidated; if that fails the regeneration still succeeded.
       let revalidated = false;
       try {
-        const response = await apiFetch(`/api/circuits/${circuit.id}`, {
+        const response = await fetch(`/api/circuits/${circuit.id}`, {
           method: "PUT",
           headers: {
             "Content-Type": "application/json",
@@ -364,8 +352,8 @@ export default function EditCircuitPage() {
         setThumbnailNotice(
           `Thumbnails regenerated (v${uploaded.version}). The circuit page may take a few minutes to show them.`,
         );
-        const updatedCircuit = await getCircuitBySlug(slug);
-        if (updatedCircuit) setCircuit(updatedCircuit);
+        const updated = await getCircuitBySlug(slug);
+        if (updated) setCircuit(updated.circuit);
         return;
       }
 
@@ -388,16 +376,14 @@ export default function EditCircuitPage() {
 
     setIsLoadingHistory(true);
     try {
-      const supabase = createClient();
-      const { data, error } = await supabase
-        .from("thumbnail_history")
-        .select("*")
-        .eq("circuit_id", circuit.id)
-        .order("version", { ascending: false });
-
-      if (error) throw error;
-
-      setThumbnailHistory(data || []);
+      const res = await fetch(`/api/circuits/${circuit.id}/thumbnails`, {
+        cache: "no-store",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to load thumbnail history");
+      }
+      setThumbnailHistory(data.history ?? []);
       setShowVersionSelector(true);
     } catch (err) {
       console.error("Failed to load thumbnail history:", err);
@@ -409,49 +395,24 @@ export default function EditCircuitPage() {
     }
   };
 
-  // Set active thumbnail version
-  const setActiveVersion = async (
-    versionId: string,
-    version: number,
-    lightUrl: string,
-    darkUrl: string,
-  ) => {
+  // Restore an earlier thumbnail version
+  const setActiveVersion = async (version: number) => {
     if (!circuit) return;
 
     try {
-      const supabase = createClient();
-
-      // Mark all versions as not current
-      await supabase
-        .from("thumbnail_history")
-        .update({ is_current: false })
-        .eq("circuit_id", circuit.id);
-
-      // Mark selected version as current
-      await supabase
-        .from("thumbnail_history")
-        .update({ is_current: true })
-        .eq("id", versionId);
-
-      // Update circuit with selected thumbnail URLs and version
-      const { error: updateError } = await supabase
-        .from("circuits")
-        .update({
-          thumbnail_light_url: lightUrl,
-          thumbnail_dark_url: darkUrl,
-          thumbnail_version: version,
-        })
-        .eq("id", circuit.id);
-
-      if (updateError) throw updateError;
-
-      // Reload circuit data
-      const updatedCircuit = await getCircuitBySlug(slug);
-      if (updatedCircuit) {
-        setCircuit(updatedCircuit);
+      const res = await fetch(`/api/circuits/${circuit.id}/thumbnails/activate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "Failed to set active version");
       }
 
-      // Reload history
+      // Reload circuit data and the history
+      const updated = await getCircuitBySlug(slug);
+      if (updated) setCircuit(updated.circuit);
       await loadThumbnailHistory();
 
       alert(`Thumbnail version ${version} is now active`);
@@ -984,12 +945,7 @@ export default function EditCircuitPage() {
                         {!version.is_current && (
                           <button
                             onClick={() =>
-                              setActiveVersion(
-                                version.id,
-                                version.version,
-                                version.thumbnail_light_url,
-                                version.thumbnail_dark_url,
-                              )
+                              setActiveVersion(version.version)
                             }
                             className="w-full px-3 py-2 bg-blue-600 text-white rounded-md text-sm font-medium hover:bg-blue-700 transition-colors"
                           >

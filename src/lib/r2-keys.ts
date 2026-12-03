@@ -1,6 +1,6 @@
 /**
- * R2 key layout and schematic processing, shared by the Next routes
- * (r2-schematic.ts, AWS SDK) and the API worker (R2 binding).
+ * R2 key layout and schematic processing, shared by the API worker, the
+ * scripts and the browser.
  *
  * Pure functions only: no storage client, no environment access.
  */
@@ -21,10 +21,19 @@ export const SCHEMATIC_CONTENT_TYPE = "text/plain; charset=utf-8";
 export const THUMBNAIL_CONTENT_TYPE = "image/png";
 
 /**
- * Get the R2 key for a circuit's schematic
+ * Get the R2 key for a circuit's schematic (processed, KiCanvas-ready)
  */
 export function getSchematicKey(circuitId: string): string {
   return `schematics/${circuitId}.kicad_sch`;
+}
+
+/**
+ * R2 key of a circuit's original schematic, exactly as uploaded (snippet or
+ * full file). Copy and download use it; it is overwritten in place, so it is
+ * not cached as immutable.
+ */
+export function getSourceKey(circuitId: string): string {
+  return `sources/${circuitId.toLowerCase()}.kicad_sch`;
 }
 
 export interface ProcessSchematicOptions {

@@ -221,20 +221,10 @@ It will skip already-imported circuits and continue with new ones.
 
 ### Monitoring
 
-**Check import progress in Supabase:**
-```sql
--- View import batches
-SELECT * FROM import_batches
-ORDER BY started_at DESC
-LIMIT 10;
-
--- View import statistics
-SELECT * FROM get_import_stats();
-
--- View failed imports
-SELECT * FROM import_records
-WHERE status = 'error'
-ORDER BY imported_at DESC;
+**Check import progress in D1:**
+```bash
+npx wrangler d1 execute circuitsnips --remote --command \
+  "SELECT * FROM import_batches ORDER BY started_at DESC LIMIT 10"
 ```
 
 **Check imported circuits:**
@@ -260,7 +250,7 @@ After successful import:
 ### Support
 
 For issues:
-1. Check API logs: `npm run dev` console output
-2. Check import tracking: Supabase `import_batches` table
+1. Check API logs: `npm run cf:preview` console output, or `npx wrangler tail` in production
+2. Check import tracking: the D1 `import_batches` table
 3. Review error messages in script output
 4. Run with `--dry-run` to preview without changes

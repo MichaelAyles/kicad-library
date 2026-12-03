@@ -25,6 +25,7 @@ import {
   extractSnippetFromFullFile,
   validateSExpression,
   selectSheetSize,
+  type SheetSize,
 } from "@/lib/kicad-parser";
 import {
   validateClipboardData,
@@ -37,11 +38,12 @@ import { MarkdownRenderer } from "@/components/MarkdownRenderer";
 import { formatDate } from "@/lib/utils";
 import { circuitUrl } from "@/lib/site";
 import {
+  CircuitGoneError,
   getCircuitBySlug,
+  getCircuitSource,
   incrementViewCount,
   incrementCopyCount,
-  checkIfFavorited,
-  toggleFavorite,
+  setFavorite,
 } from "@/lib/circuits";
 import type { CircuitView } from "@/lib/public-circuits";
 import { useRouteSlug } from "@/lib/route-slug";
@@ -50,9 +52,11 @@ import {
   type CircuitPartsSummary,
 } from "@/lib/circuit-summary";
 import { useAuth } from "@/hooks/useAuth";
-import { isAdmin } from "@/lib/admin";
 
 type SourceStatus = "loading" | "ready" | "error";
+
+const isSheetSize = (value: string | null): value is SheetSize =>
+  value === "A4" || value === "A3" || value === "A2";
 
 interface CircuitDetailProps {
   slug: string;
@@ -89,7 +93,6 @@ export function CircuitDetail({
     initialParts,
   ); // Parsed metadata from S-expression
   const [isFlagModalOpen, setIsFlagModalOpen] = useState(false);
-  const [isUserAdmin, setIsUserAdmin] = useState(false);
   // State of the raw S-expression that copy, download and the S-expression
   // panel need. The server never sends it, so it always loads in the browser.
   const [sourceStatus, setSourceStatus] = useState<SourceStatus>("loading");
@@ -100,26 +103,37 @@ export function CircuitDetail({
     );
   };
 
+  const notFoundMessage = (err: unknown) =>
+    err instanceof CircuitGoneError
+      ? "This circuit has been removed."
+      : "Circuit not found";
+
   // Pre-built circuit page: fetch the raw S-expression and the current
   // fields. The page was built at deploy time, so its counters (and any
-  // edits since) are refreshed from the database here.
-  const loadSource = async (circuitId: string, title: string) => {
+  // edits since) are refreshed from the API here.
+  const loadSource = async (circuitId: string) => {
     setSourceStatus("loading");
     try {
-      const source = await getCircuitBySlug(slug ?? "");
-      if (!source || source.id !== circuitId) {
+      const lookup = await getCircuitBySlug(slug ?? "");
+      if (!lookup || lookup.circuit.id !== circuitId) {
         // Deleted, renamed or made private since the page was built
         setCircuit(null);
         setError("Circuit not found");
         return;
       }
-      const { raw_sexpr, ...fields } = source;
+      const fields = lookup.circuit;
       setCircuit(fields);
-      setFavoriteCount(source.favorite_count);
-      setCopyCount(source.copy_count);
-      prepareCircuitData(raw_sexpr, source.title || title);
+      setIsFavorited(lookup.isFavorited);
+      setFavoriteCount(fields.favorite_count);
+      setCopyCount(fields.copy_count);
+      prepareCircuitData(await getCircuitSource(circuitId), fields);
       setSourceStatus("ready");
     } catch (err) {
+      if (err instanceof CircuitGoneError) {
+        setCircuit(null);
+        setError(notFoundMessage(err));
+        return;
+      }
       console.error("Failed to load circuit data:", err);
       setSourceStatus("error");
     }
@@ -130,21 +144,32 @@ export function CircuitDetail({
   // where the user's session applies.
   const loadFullCircuit = async (slug: string) => {
     try {
-      const circuitData = await getCircuitBySlug(slug);
-      if (!circuitData) {
+      const lookup = await getCircuitBySlug(slug);
+      if (!lookup) {
         setError("Circuit not found");
         return;
       }
-      const { raw_sexpr, ...circuitFields } = circuitData;
-      setCircuit(circuitFields);
-      setFavoriteCount(circuitData.favorite_count);
-      setCopyCount(circuitData.copy_count);
-      prepareCircuitData(raw_sexpr, circuitData.title);
-      setSourceStatus("ready");
-      countView(circuitData.id);
+      const fields = lookup.circuit;
+      setCircuit(fields);
+      setIsFavorited(lookup.isFavorited);
+      setFavoriteCount(fields.favorite_count);
+      setCopyCount(fields.copy_count);
+      setIsLoading(false);
+      countView(fields.id);
+      try {
+        prepareCircuitData(await getCircuitSource(fields.id), fields);
+        setSourceStatus("ready");
+      } catch (err) {
+        console.error("Failed to load schematic source:", err);
+        setSourceStatus("error");
+      }
     } catch (err) {
-      console.error("Failed to load circuit:", err);
-      setError(err instanceof Error ? err.message : "Failed to load circuit");
+      if (err instanceof CircuitGoneError) {
+        setError(notFoundMessage(err));
+      } else {
+        console.error("Failed to load circuit:", err);
+        setError(err instanceof Error ? err.message : "Failed to load circuit");
+      }
     } finally {
       setIsLoading(false);
     }
@@ -153,7 +178,7 @@ export function CircuitDetail({
   useEffect(() => {
     if (!slug) return;
     if (initialCircuit) {
-      loadSource(initialCircuit.id, initialCircuit.title).finally(() =>
+      loadSource(initialCircuit.id).finally(() =>
         countView(initialCircuit.id),
       );
     } else {
@@ -164,43 +189,21 @@ export function CircuitDetail({
   }, [slug]);
 
   const retryLoadSource = () => {
-    if (circuit) loadSource(circuit.id, circuit.title);
+    if (circuit) loadSource(circuit.id);
   };
 
-  // Check if the signed-in user has favorited this circuit
-  const circuitId = circuit?.id;
+  // Signed out (e.g. in another tab): nothing is favourited
   useEffect(() => {
-    if (!circuitId || !user?.id) {
-      setIsFavorited(false);
-      return;
-    }
-    let cancelled = false;
-    checkIfFavorited(circuitId, user.id)
-      .then((favorited) => {
-        if (!cancelled) setIsFavorited(favorited);
-      })
-      .catch((err) => console.error("Failed to check favorite:", err));
-    return () => {
-      cancelled = true;
-    };
-  }, [circuitId, user?.id]);
-
-  // Check if current user is admin
-  useEffect(() => {
-    const checkAdmin = async () => {
-      if (user) {
-        const adminStatus = await isAdmin(user);
-        setIsUserAdmin(adminStatus);
-      } else {
-        setIsUserAdmin(false);
-      }
-    };
-
-    checkAdmin();
+    if (!user) setIsFavorited(false);
   }, [user]);
 
+  const isUserAdmin = user?.isAdmin === true;
+
   // Helper function to prepare data from database
-  const prepareCircuitData = (rawSexpr: string, title: string) => {
+  const prepareCircuitData = (
+    rawSexpr: string,
+    fields: { title: string; paper_size: string | null },
+  ) => {
     // Use the server-parsed metadata if we have it; otherwise (private
     // circuits, which the server can't see) parse the S-expression here.
     let parts = initialParts;
@@ -215,10 +218,17 @@ export function CircuitDetail({
     if (isClipboardSnippet(rawSexpr)) {
       // It's a snippet - use as-is for copy, wrap for preview/download
       // Calculate the appropriate sheet size based on bounding box
-      const paperSize = parts ? selectSheetSize(parts.boundingBox).size : "A4";
+      const paperSize: SheetSize = isSheetSize(fields.paper_size)
+        ? fields.paper_size
+        : parts
+          ? selectSheetSize(parts.boundingBox).size
+          : "A4";
 
       setSnippetData(rawSexpr);
-      setFullFileData(wrapSnippetToFullFile(rawSexpr, { title, paperSize }));
+      setFullFileData(wrapSnippetToFullFile(rawSexpr, {
+          title: fields.title,
+          paperSize,
+        }));
     } else {
       // It's a full file - extract snippet for copy, use as-is for preview/download
       setSnippetData(extractSnippetFromFullFile(rawSexpr));
@@ -322,7 +332,7 @@ export function CircuitDetail({
 
     try {
       // Toggle favorite in database
-      const newFavoritedState = await toggleFavorite(circuit.id, user.id);
+      const newFavoritedState = await setFavorite(circuit.id, !isFavorited);
 
       // Update local state
       setIsFavorited(newFavoritedState);

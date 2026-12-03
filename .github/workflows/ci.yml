@@ -38,16 +38,17 @@ jobs:
       - name: Test
         run: npm test
 
+      # The D1 migrations apply cleanly to an empty local database
+      - name: Apply migrations (local D1)
+        run: npx wrangler d1 migrations apply circuitsnips --local --persist-to .wrangler/ci
+
       # A static export of every page. Circuit pages are skipped (they need
-      # the live database); the shell page they fall back to is still built.
-      # The Supabase client throws at import without these; placeholders are
-      # enough, since nothing talks to Supabase during this build.
+      # a D1 snapshot, see scripts/snapshot-d1.mjs); the shell page they fall
+      # back to is still built.
       - name: Build
         run: npm run build
         env:
           CIRCUITSNIPS_SKIP_CIRCUIT_PAGES: 1
-          NEXT_PUBLIC_SUPABASE_URL: https://placeholder.supabase.co
-          NEXT_PUBLIC_SUPABASE_ANON_KEY: placeholder-anon-key
           NEXT_TELEMETRY_DISABLED: 1
 
       # Bundles the API worker with the static assets, without deploying

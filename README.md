@@ -33,7 +33,7 @@ As an electronics engineer, I found myself repeatedly designing the same common 
 - Interactive schematic preview using KiCanvas (WebGL viewer)
 - Copy to clipboard with embedded attribution (author, source, license)
 - Download as .kicad_sch file
-- GitHub OAuth and email/password authentication
+- Sign in with email/password, GitHub or Google (WorkOS AuthKit)
 - 8 open hardware licenses (CERN-OHL-S-2.0, MIT, Apache-2.0, GPL-3.0, etc.)
 
 **Discovery & Search**
@@ -72,22 +72,24 @@ As an electronics engineer, I found myself repeatedly designing the same common 
 ## Architecture
 
 ```
-Next.js 15 (App Router)
-├── Frontend: React 19, TypeScript, Tailwind CSS, shadcn/ui patterns
-├── Backend: Next.js API routes on Cloudflare Workers (via OpenNext)
-├── Database: Supabase (PostgreSQL with RLS, full-text search, RPC functions)
-├── Storage: Cloudflare R2 (schematics + thumbnails, CDN-cached)
+Cloudflare Workers
+├── Frontend: Next.js 15 static export (React 19, TypeScript, Tailwind CSS), served as assets
+├── API: Hono worker (worker/) for /api/* and page misses
+├── Database: Cloudflare D1 (SQLite, FTS5 search; schema in migrations/)
+├── Storage: Cloudflare R2 (original uploads, processed schematics, thumbnails)
 ├── Viewer: KiCanvas (WebGL, loaded as custom element)
-└── Auth: Supabase Auth (GitHub OAuth + email/password)
+└── Auth: WorkOS AuthKit, run server-side by the worker (HttpOnly session cookie)
 ```
+
+See [docs/cloudflare-migration.md](docs/cloudflare-migration.md) for the schema, the auth flow and how the data moved from Supabase.
 
 **Key Technical Details**
 
 *S-Expression Processing*: KiCad uses S-expressions for both file storage and clipboard data. The parser handles snippet detection, wrapping snippets into valid .kicad_sch files, metadata extraction (components, nets, bounding box), paper size selection, and hierarchical sheet removal.
 
-*Lazy R2 Cache*: The schematic API route acts as a write-through cache. If a circuit already has a processed schematic in R2, the route 302-redirects to the CDN URL (zero compute). On cache miss, it processes once, uploads to R2, updates the DB, and redirects. All 4,300+ circuits are pre-cached in R2.
+*Lazy R2 Cache*: The schematic API route acts as a write-through cache. If a circuit already has a processed schematic in R2, the route 302-redirects to the CDN URL (zero compute). On cache miss, it processes once, uploads to R2, updates the DB, and redirects. The original upload lives in a separate, private R2 bucket (`circuitsnips-sources`, `sources/<id>.kicad_sch`), since D1 rows are kept small; it is only served through the worker after an access check. Processed schematics of private and delisted circuits live there too, never in the public bucket.
 
-*Search*: PostgreSQL full-text search with weighted tsvector ranking (tags > title > description), GIN indexes, and a server-side RPC function. Falls back to pattern matching if the RPC fails.
+*Search*: SQLite FTS5 with bm25 weights (tags > title > description), plus substring matching, so partial part numbers still match. Only public circuits are indexed for results.
 
 *Thumbnails*: Client-side capture from KiCanvas via native canvas export (with html2canvas fallback), uploaded to R2 with versioning and optimistic locking to prevent race conditions.
 
@@ -97,7 +99,7 @@ A platform like this is useless without content, but nobody will contribute to a
 
 The kicad_sch S-expressions were flattened using a tokenizer, then fed into Gemini Flash 2.5 to extract and rank subcircuits. This gave us **4,300+ schematic files** with correct licenses and attribution, at an API cost of under £10.
 
-The scraped collection includes circuits from automotive projects, medical devices, and hardware that's been to space. The classifier grades circuits on quality, which affects search ranking. There's a toggle to hide bulk uploads entirely from browse and search for users who prefer curated content only.
+The scraped collection includes circuits from automotive projects, medical devices, and hardware that's been to space. The classifier grades circuits on quality, which affects search ranking. There's a toggle to hide bulk uploads entirely from browse and search for users who prefer curated content only. With the move to Cloudflare, that original scraped batch was delisted (hidden everywhere, and its pages return 410 Gone) in favour of a smaller curated seed catalogue (`seed/`).
 
 If users don't wish for their schematics to be included, there's a one-click report that doesn't require login.
 
@@ -107,20 +109,21 @@ If users don't wish for their schematics to be included, there's a one-click rep
 git clone https://github.com/MichaelAyles/kicad-library.git
 cd kicad-library
 npm install
-cp .env.example .env.local
-# Add your Supabase and R2 credentials to .env.local
-npm run dev
+npm run db:migrate:local                       # create the local D1 database
+CIRCUITSNIPS_SKIP_CIRCUIT_PAGES=1 npm run cf:preview   # build and serve on localhost:8787
 ```
 
-**Database setup**: Create a Supabase project, then run `supabase/setup.sql` in the SQL editor. It's idempotent - safe to run multiple times. Configure GitHub OAuth in Authentication → Providers → GitHub.
+The site needs the worker for `/api/*`, so use `cf:preview` (`wrangler dev`, with local D1 and R2) rather than `next dev` alone. Signing in locally needs a WorkOS staging environment: put `WORKOS_CLIENT_ID` and `WORKOS_API_KEY` in `.dev.vars` and add `http://localhost:8787/api/auth/callback` as a redirect URI. `.env.example` lists every setting.
 
-**Environment variables**: See `.env.example` for required Supabase URL/keys and Cloudflare R2 credentials.
+To build circuit pages locally, snapshot a database first: `node scripts/snapshot-d1.mjs --local` (or `--remote`).
 
 ## Development
 
 ```bash
-npm run dev          # Start dev server (localhost:3000)
-npm run build        # Production build (includes type checking + linting)
+npm run cf:preview   # Build and run site + API locally (localhost:8787)
+npm run build        # Static export to out/ (needs .data/ snapshot or CIRCUITSNIPS_SKIP_CIRCUIT_PAGES=1)
+npm run snapshot     # Snapshot public circuits from D1 (--local or --remote)
+npm run typecheck:worker
 npm run lint         # ESLint
 npm test             # Vitest unit tests (test/)
 npm run import       # Run batch import script
@@ -139,16 +142,16 @@ The site is a static export (`out/`) served as Cloudflare Workers static assets.
 
 ```bash
 npm run cf:preview      # Build and run the worker locally (localhost:8787; secrets in .dev.vars)
-npm run cf:deploy       # Build and deploy to Cloudflare
+npm run cf:deploy       # Snapshot D1, build and deploy to Cloudflare
 ```
 
 - `.github/workflows/deploy.yml` rebuilds and deploys `main` daily (and on demand) once the `CLOUDFLARE_API_TOKEN` secret is set, so merged changes reach production within a day.
 - If the worker has a `GITHUB_DEPLOY_TOKEN` secret (a fine-grained token for this repository with *Actions: Read and write*), deleting a circuit, making it private, editing it or deleting an account starts that workflow at once, so stale static pages are replaced within minutes rather than at the next daily build.
 - The bare domain `circuitsnips.com` redirects to www through a zone Redirect Rule (Cloudflare dashboard: Rules > Redirect Rules), which runs before the worker.
 - Static asset requests don't invoke the worker and are free; only `/api/*` and page misses count against the Workers request and CPU limits.
-- `wrangler.jsonc` defines the worker, its R2 binding and its vars. Secrets are set with `npx wrangler secret put <NAME>` (the list is in the file).
+- `wrangler.jsonc` defines the worker, its D1 and R2 bindings and its vars. Secrets are set with `npx wrangler secret put <NAME>` (the list is in the file). Schema changes are D1 migrations in `migrations/`, applied with `npx wrangler d1 migrations apply circuitsnips --remote` before deploying code that needs them.
 - Every public circuit gets its own page at build time. Circuits added since the last build are served by a shell page (`/circuit/_`) that loads them in the browser, with `noindex`, until the next build. `CIRCUITSNIPS_MAX_CIRCUIT_PAGES` and `CIRCUITSNIPS_SKIP_CIRCUIT_PAGES=1` limit the build for testing.
-- `NEXT_PUBLIC_*` values are inlined at build time from `.env.local`. `NEXT_PUBLIC_AUTH_PROVIDER` chooses Supabase Auth (default) or WorkOS AuthKit; see `docs/workos-migration.md`.
+- The build needs no secrets: circuit pages come from the D1 snapshot (`.data/`), and auth runs in the worker.
 - The public R2 bucket's CORS policy must allow the site's origin, or KiCanvas can't load schematics.
 
 ## Roadmap

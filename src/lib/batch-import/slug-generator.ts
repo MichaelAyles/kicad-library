@@ -5,8 +5,6 @@
  * with collision handling
  */
 
-import { SupabaseClient } from "@supabase/supabase-js";
-
 /**
  * Generate a slug from subcircuit name and repo name
  *
@@ -53,51 +51,27 @@ export function sanitizeSlug(input: string): string {
 }
 
 /**
- * Generate a unique slug by checking database and handling collisions
+ * Generate a unique slug by checking the database and handling collisions
  *
  * If base slug exists, appends -2, -3, etc. until unique
  *
- * @param supabase - Supabase client
+ * @param slugExists - Whether any circuit already uses a slug
  * @param subcircuitName - Name of the subcircuit
  * @param repoName - Repository name
  * @returns Unique slug guaranteed not to exist in database
  */
 export async function generateUniqueSlug(
-  supabase: SupabaseClient,
+  slugExists: (slug: string) => Promise<boolean>,
   subcircuitName: string,
   repoName: string,
 ): Promise<string> {
   const baseSlug = generateBaseSlug(subcircuitName, repoName);
-
-  // Check if base slug exists
-  const { data: existing } = await supabase
-    .from("circuits")
-    .select("slug")
-    .eq("slug", baseSlug)
-    .maybeSingle();
-
-  // If no collision, return base slug
-  if (!existing) {
-    return baseSlug;
-  }
+  if (!(await slugExists(baseSlug))) return baseSlug;
 
   // Handle collision - try with counter
-  let counter = 2;
-  let uniqueSlug = `${baseSlug}-${counter}`;
-
-  while (counter < 100) {
-    const { data: collision } = await supabase
-      .from("circuits")
-      .select("slug")
-      .eq("slug", uniqueSlug)
-      .maybeSingle();
-
-    if (!collision) {
-      return uniqueSlug;
-    }
-
-    counter++;
-    uniqueSlug = `${baseSlug}-${counter}`;
+  for (let counter = 2; counter < 100; counter++) {
+    const uniqueSlug = `${baseSlug}-${counter}`;
+    if (!(await slugExists(uniqueSlug))) return uniqueSlug;
   }
 
   // Fallback: append timestamp if we somehow hit 100 collisions

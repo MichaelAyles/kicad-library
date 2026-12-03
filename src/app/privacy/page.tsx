@@ -38,12 +38,14 @@ export default function PrivacyPage() {
             <h3 className="text-xl font-semibold mb-3">
               2.1 Account Information
             </h3>
-            <p>When you create an account via GitHub OAuth, we collect:</p>
+            <p>
+              When you create an account (with email and password, GitHub or
+              Google), we collect:
+            </p>
             <ul className="list-disc pl-6 mb-4">
-              <li>GitHub username</li>
-              <li>GitHub profile picture (avatar)</li>
-              <li>GitHub profile URL</li>
-              <li>Email address (if publicly available)</li>
+              <li>Email address</li>
+              <li>Your name and profile picture, if your provider shares them</li>
+              <li>A username, which you can change in your settings</li>
             </ul>
 
             <h3 className="text-xl font-semibold mb-3">
@@ -59,16 +61,11 @@ export default function PrivacyPage() {
             </ul>
 
             <h3 className="text-xl font-semibold mb-3">2.3 Usage Data</h3>
-            <p>We collect anonymous usage statistics via Vercel Analytics:</p>
-            <ul className="list-disc pl-6 mb-4">
-              <li>Page views and visitor counts</li>
-              <li>Referral sources</li>
-              <li>Browser and device information</li>
-              <li>Geographic region (country-level only)</li>
-            </ul>
             <p>
-              <strong>Note:</strong> Vercel Analytics is privacy-friendly and
-              does not use cookies or track individual users.
+              We count circuit views and copies. Our hosting provider,
+              Cloudflare, processes request data (such as IP address and
+              browser) to serve the site and protect it from abuse. We do not
+              use analytics cookies or track individual users.
             </p>
           </section>
 
@@ -97,8 +94,8 @@ export default function PrivacyPage() {
               necessary for authentication and platform functionality:
             </p>
             <ul className="list-disc pl-6 mb-4">
-              <li>Supabase authentication cookies (httpOnly, secure)</li>
-              <li>Session management cookies</li>
+              <li>A session cookie that keeps you signed in (httpOnly, secure)</li>
+              <li>A short-lived cookie that protects the sign-in flow</li>
             </ul>
             <p>
               We do <strong>not</strong> use third-party tracking cookies,
@@ -113,16 +110,12 @@ export default function PrivacyPage() {
             <p>Your data is stored securely using:</p>
             <ul className="list-disc pl-6 mb-4">
               <li>
-                <strong>Supabase:</strong> PostgreSQL database with Row-Level
-                Security (RLS) policies
+                <strong>Cloudflare:</strong> Hosting (Workers), database (D1)
+                and file storage (R2), with HTTPS encryption
               </li>
               <li>
-                <strong>Vercel:</strong> Hosting infrastructure with HTTPS
-                encryption
-              </li>
-              <li>
-                <strong>GitHub:</strong> OAuth authentication (no passwords
-                stored)
+                <strong>WorkOS:</strong> Sign-in and account management
+                (passwords are stored by WorkOS, never by CircuitSnips)
               </li>
             </ul>
             <p>
@@ -143,14 +136,14 @@ export default function PrivacyPage() {
             <p>We share data only with essential service providers:</p>
             <ul className="list-disc pl-6">
               <li>
-                <strong>Supabase:</strong> Database and authentication services
+                <strong>Cloudflare:</strong> Hosting, database and file storage
               </li>
               <li>
-                <strong>GitHub:</strong> OAuth authentication provider
+                <strong>WorkOS:</strong> Authentication
               </li>
               <li>
-                <strong>Vercel:</strong> Hosting and analytics
-                (privacy-friendly, no cookies)
+                <strong>GitHub and Google:</strong> If you choose to sign in
+                with them
               </li>
             </ul>
           </section>
@@ -279,7 +272,8 @@ export default function PrivacyPage() {
                 <strong>Data Controller:</strong> CircuitSnips
               </li>
               <li>
-                <strong>Data Processor:</strong> Supabase (data hosting)
+                <strong>Data Processors:</strong> Cloudflare (hosting and data
+                storage), WorkOS (authentication)
               </li>
               <li>
                 <strong>Your Rights:</strong> Access, rectification, erasure,

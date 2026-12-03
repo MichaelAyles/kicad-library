@@ -1,15 +1,17 @@
 /**
- * Server-side reads of public circuits for cacheable routes: the circuit
- * detail page and the sitemap.
+ * Build-time reads of public circuits for the static export: the circuit
+ * detail pages and the sitemap.
  *
- * Uses the cookie-less anon client, so RLS only returns public circuits and the
- * result is the same for every visitor, which is what makes it safe to cache.
- * Private circuits are never returned here; the detail page falls back to the
- * browser fetch (with the owner's session) for those.
+ * The build has no database. `node scripts/snapshot-d1.mjs` writes the
+ * public circuits from D1 to .data/public-circuits.json (and, with
+ * --sources, their original uploads to .data/sources/) before `next build`.
+ * Only public circuits are in it, so every page is the same for every
+ * visitor; private circuits are loaded in the browser (shell page).
  */
 
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { cache } from "react";
-import { createPublicClient } from "@/lib/supabase/public";
 import { validateSExpression } from "@/lib/kicad-parser";
 import {
   summarizeMetadata,
@@ -17,111 +19,109 @@ import {
 } from "@/lib/circuit-summary";
 import type { Circuit } from "@/lib/circuits";
 
-/**
- * A circuit as rendered by the detail page, without the (large) raw
- * S-expression. (is_featured is declared on Circuit but has no DB column.)
- */
-export type CircuitView = Omit<
-  Circuit,
-  "raw_sexpr" | "file_path" | "is_featured"
->;
+/** A circuit as rendered by the detail page. */
+export type CircuitView = Omit<Circuit, "is_featured">;
 
 export interface PublicCircuitPage {
   circuit: CircuitView;
-  /** Parsed parts list and stats, or null if the schematic didn't parse. */
+  /** Parsed parts list and stats, or null if there's no parsed source. */
   parts: CircuitPartsSummary | null;
 }
 
-const DETAIL_COLUMNS = `
-  id, slug, title, description, user_id, raw_sexpr, schematic_r2_url, tags,
-  category, license, view_count, copy_count, favorite_count, comment_count,
-  thumbnail_light_url, thumbnail_dark_url, thumbnail_version, is_public,
-  sheet_size, github_owner, github_repo, created_at, updated_at,
-  user:profiles(id, username, avatar_url)
-`;
+interface Snapshot {
+  generated_at: string;
+  circuits: CircuitView[];
+}
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function snapshotPath(): string {
+  return (
+    process.env.CIRCUITSNIPS_SNAPSHOT ||
+    join(process.cwd(), ".data", "public-circuits.json")
+  );
+}
+
+const skipCircuitPages = () =>
+  process.env.CIRCUITSNIPS_SKIP_CIRCUIT_PAGES === "1";
 
 /**
- * Fetch a public circuit by slug and parse its parts list on the server.
- * Returns null if no public circuit has that slug. The raw S-expression is
- * parsed here and dropped, so it never reaches the HTML or RSC payload.
- *
- * Wrapped in React cache() so generateMetadata and the page share one query.
+ * The snapshot, read once per build worker. A missing or unreadable
+ * snapshot fails the build (rather than shipping a site without circuit
+ * pages), unless circuit pages are skipped.
+ */
+const readSnapshot = cache((): Snapshot => {
+  const path = snapshotPath();
+  if (!existsSync(path)) {
+    if (skipCircuitPages()) return { generated_at: "", circuits: [] };
+    throw new Error(
+      `No circuit snapshot at ${path}. Run "node scripts/snapshot-d1.mjs" ` +
+        "(or set CIRCUITSNIPS_SKIP_CIRCUIT_PAGES=1 to build without circuit pages).",
+    );
+  }
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as Snapshot;
+  if (!Array.isArray(parsed.circuits)) {
+    throw new Error(`Malformed circuit snapshot at ${path}`);
+  }
+  return parsed;
+});
+
+const circuitsBySlug = cache(
+  () => new Map(readSnapshot().circuits.map((c) => [c.slug, c])),
+);
+
+/** The circuit's original upload, if the snapshot saved it. */
+function readSource(id: string): string | null {
+  if (!UUID_RE.test(id)) return null;
+  const file = join(snapshotPath(), "..", "sources", `${id}.kicad_sch`);
+  return existsSync(file) ? readFileSync(file, "utf8") : null;
+}
+
+/**
+ * A public circuit by slug, with its parts list parsed at build time when
+ * its source was snapshotted. Null if no public circuit has that slug.
+ * Wrapped in React cache() so generateMetadata and the page share one read.
  */
 export const getPublicCircuitPage = cache(
   async (slug: string): Promise<PublicCircuitPage | null> => {
-    const supabase = createPublicClient();
-    const { data, error } = await supabase
-      .from("circuits")
-      .select(DETAIL_COLUMNS)
-      .eq("slug", slug)
-      .eq("is_public", true)
-      .maybeSingle();
-
-    if (error) {
-      // Throw rather than return null, so a failed query fails the build
-      // instead of shipping a "not found" page for a public circuit.
-      throw new Error(`Failed to load circuit "${slug}": ${error.message}`);
-    }
-    if (!data) return null;
-
-    const { raw_sexpr, ...circuit } = data as unknown as Circuit;
+    const circuit = circuitsBySlug().get(slug);
+    if (!circuit) return null;
 
     let parts: CircuitPartsSummary | null = null;
-    try {
-      const validation = validateSExpression(raw_sexpr);
-      if (validation.valid && validation.metadata) {
-        parts = summarizeMetadata(validation.metadata);
+    const source = readSource(circuit.id);
+    if (source) {
+      try {
+        const validation = validateSExpression(source);
+        if (validation.valid && validation.metadata) {
+          parts = summarizeMetadata(validation.metadata);
+        }
+      } catch (err) {
+        console.error(`Failed to parse schematic for "${slug}":`, err);
       }
-    } catch (err) {
-      console.error(`Failed to parse schematic for "${slug}":`, err);
     }
-
     return { circuit, parts };
   },
 );
 
-// PostgREST returns at most 1000 rows per request
-const SITEMAP_PAGE_SIZE = 1000;
-
-/**
- * List every public circuit's slug and last update, paging past PostgREST's
- * row cap. Throws on any query error so a build never ships a partial list.
- */
+/** Every public circuit's slug and last update, oldest first. */
 export async function listPublicCircuitSlugs(): Promise<
   Array<{ slug: string; updated_at: string | null }>
 > {
-  const supabase = createPublicClient();
-  const rows: Array<{ slug: string; updated_at: string | null }> = [];
-
-  for (let from = 0; ; from += SITEMAP_PAGE_SIZE) {
-    const { data, error } = await supabase
-      .from("circuits")
-      .select("slug, updated_at")
-      .eq("is_public", true)
-      .order("created_at", { ascending: true })
-      .order("id", { ascending: true })
-      .range(from, from + SITEMAP_PAGE_SIZE - 1);
-
-    if (error) {
-      throw new Error(`Failed to list public circuits: ${error.message}`);
-    }
-    rows.push(...(data ?? []));
-    if (!data || data.length < SITEMAP_PAGE_SIZE) break;
-  }
-
-  return rows;
+  return readSnapshot().circuits.map(({ slug, updated_at }) => ({
+    slug,
+    updated_at: updated_at ?? null,
+  }));
 }
 
 /**
- * The circuit slugs to pre-build. CI builds with placeholder Supabase
- * settings and no database, so there it builds only the shell page; any
- * other build with a database error fails rather than shipping a site with
- * circuit pages missing.
+ * The circuit slugs to pre-build. CI sets CIRCUITSNIPS_SKIP_CIRCUIT_PAGES=1
+ * and builds only the shell page.
  */
 export async function listCircuitSlugsForBuild(): Promise<
   Array<{ slug: string; updated_at: string | null }>
 > {
-  if (process.env.CIRCUITSNIPS_SKIP_CIRCUIT_PAGES === "1") return [];
+  if (skipCircuitPages()) return [];
   const all = await listPublicCircuitSlugs();
   // Local test builds can cap the page count (each page is ~110 KB on disk)
   const max = Number(process.env.CIRCUITSNIPS_MAX_CIRCUIT_PAGES);

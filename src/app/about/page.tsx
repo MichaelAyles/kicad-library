@@ -96,11 +96,11 @@ export default function AboutPage() {
                     <strong>Stack:</strong>
                   </p>
                   <ul className="list-disc list-inside space-y-1 ml-2">
-                    <li>Next.js 14 with App Router</li>
-                    <li>Supabase (PostgreSQL, Auth, Storage)</li>
+                    <li>Next.js (static export) with App Router</li>
+                    <li>Cloudflare Workers, D1 and R2</li>
+                    <li>WorkOS AuthKit for sign-in</li>
                     <li>KiCanvas for schematic rendering</li>
                     <li>Tailwind CSS + shadcn/ui</li>
-                    <li>Vercel for deployment</li>
                   </ul>
                 </div>
 
