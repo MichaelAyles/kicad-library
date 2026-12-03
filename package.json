@@ -12,8 +12,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck:worker": "tsc --noEmit -p worker/tsconfig.json",
+    "snapshot": "node scripts/snapshot-d1.mjs",
+    "db:migrate:local": "wrangler d1 migrations apply circuitsnips --local",
     "cf:preview": "next build && wrangler dev",
-    "cf:deploy": "next build && wrangler deploy"
+    "cf:deploy": "node scripts/snapshot-d1.mjs --sources && next build && wrangler deploy"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.940.0",

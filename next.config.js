@@ -19,14 +19,6 @@ const nextConfig = {
       },
     ],
   },
-  webpack(config) {
-    // Only the provider the site is built for (src/lib/auth/config.ts) is
-    // ever mounted; keep the other one's SDK out of the Supabase bundle
-    if (process.env.NEXT_PUBLIC_AUTH_PROVIDER !== 'workos') {
-      config.resolve.alias['@workos-inc/authkit-react'] = false
-    }
-    return config
-  },
 }
 
 module.exports = nextConfig

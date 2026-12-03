@@ -5,11 +5,17 @@ name: Deploy
 # entries) and on demand. Between builds, new circuits are served by the
 # shell page.
 #
-# Needs repository secrets CLOUDFLARE_API_TOKEN (Workers Scripts: Edit) and
-# CLOUDFLARE_ACCOUNT_ID, plus NEXT_PUBLIC_SUPABASE_URL and
-# NEXT_PUBLIC_SUPABASE_ANON_KEY. Optional repository variables:
-# NEXT_PUBLIC_AUTH_PROVIDER, NEXT_PUBLIC_WORKOS_CLIENT_ID,
-# NEXT_PUBLIC_WORKOS_API_HOSTNAME. Skips itself until the token is set.
+# Repository secrets:
+#   CLOUDFLARE_API_TOKEN   an API token with these permissions:
+#                            Account > Workers Scripts: Edit   (deploy)
+#                            Account > D1: Read                (snapshot)
+#                            Zone > Workers Routes: Edit       (the www route)
+#                          (D1: Edit is not needed: migrations are applied
+#                          by hand, see docs/cloudflare-migration.md)
+#   CLOUDFLARE_ACCOUNT_ID
+# Nothing else: the build reads public circuits from a D1 snapshot, and
+# auth/API settings are worker secrets (wrangler secret put), not build vars.
+# Without the token the workflow warns and does nothing.
 
 on:
   schedule:
@@ -32,7 +38,7 @@ jobs:
     steps:
       - name: Check configuration
         if: env.HAS_TOKEN != 'true'
-        run: echo "::notice::CLOUDFLARE_API_TOKEN is not set; skipping deploy."
+        run: echo "::warning::CLOUDFLARE_API_TOKEN is not set; skipping the D1 snapshot, build and deploy."
 
       - uses: actions/checkout@v5
         if: env.HAS_TOKEN == 'true'
@@ -48,15 +54,18 @@ jobs:
       - if: env.HAS_TOKEN == 'true'
         run: npm ci
 
+      # Public circuits (and their sources, for the parts lists) from D1
+      - name: Snapshot D1
+        if: env.HAS_TOKEN == 'true'
+        run: node scripts/snapshot-d1.mjs --remote --sources
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
       - name: Build
         if: env.HAS_TOKEN == 'true'
         run: npm run build
         env:
-          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
-          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
-          NEXT_PUBLIC_AUTH_PROVIDER: ${{ vars.NEXT_PUBLIC_AUTH_PROVIDER }}
-          NEXT_PUBLIC_WORKOS_CLIENT_ID: ${{ vars.NEXT_PUBLIC_WORKOS_CLIENT_ID }}
-          NEXT_PUBLIC_WORKOS_API_HOSTNAME: ${{ vars.NEXT_PUBLIC_WORKOS_API_HOSTNAME }}
           NEXT_TELEMETRY_DISABLED: 1
 
       - name: Deploy

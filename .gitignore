@@ -38,9 +38,6 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
-# Vercel
-.vercel
-
 # TypeScript
 *.tsbuildinfo
 next-env.d.ts
@@ -201,6 +198,8 @@ CLAUDE.md
 # Cloudflare Workers (OpenNext)
 .open-next
 .wrangler
+# D1 snapshot for the static build (scripts/snapshot-d1.mjs)
+/.data/
 .dev.vars*
 cloudflare-env.d.ts
 dist-worker
