@@ -20,6 +20,15 @@
     "directory": "out",
     "binding": "ASSETS"
   },
+  "d1_databases": [
+    // All data. Schema: migrations/ (npx wrangler d1 migrations apply circuitsnips)
+    {
+      "binding": "DB",
+      "database_name": "circuitsnips",
+      "database_id": "ba5fbe2d-b096-405f-b9a4-e956088a29e6",
+      "migrations_dir": "migrations"
+    }
+  ],
   "r2_buckets": [
     // Public circuit files: schematics/ and thumbnails/
     { "binding": "SCHEMATICS_BUCKET", "bucket_name": "circuitsnips" }
