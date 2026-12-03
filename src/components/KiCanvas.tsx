@@ -2,25 +2,10 @@
 
 import { useState, useEffect, useRef } from "react";
 import { useTheme } from "next-themes";
+import { loadKiCanvas } from "@/lib/kicanvas-loader";
 
-const KICANVAS_SRC = "/kicanvas/kicanvas.js";
-
-/**
- * Load the KiCanvas web component (self-hosted from the michaelayles/kicanvas
- * fork) only on pages that render a viewer, instead of on every page.
- * Existing <kicanvas-embed> elements upgrade once the script defines them.
- */
-function ensureKiCanvasScript() {
-  if (typeof document === "undefined") return;
-  if (customElements.get("kicanvas-embed")) return;
-  if (document.querySelector(`script[src="${KICANVAS_SRC}"]`)) return;
-  const script = document.createElement("script");
-  script.type = "module";
-  script.src = KICANVAS_SRC;
-  // On failure, remove the tag so a later viewer mount can retry the load
-  script.onerror = () => script.remove();
-  document.head.appendChild(script);
-}
+/** How long a viewer may take to load before we offer a retry. */
+const LOAD_TIMEOUT_MS = 20_000;
 
 // Declare the kicanvas-embed custom element for TypeScript (React 19 scopes
 // JSX under the "react" module rather than the global namespace)
@@ -101,14 +86,60 @@ export function KiCanvas({
   onCopy,
 }: KiCanvasProps) {
   const [mounted, setMounted] = useState(false);
+  // Bumped by "Retry" to recreate the viewer element (and reload the script
+  // if that is what failed)
+  const [attempt, setAttempt] = useState(0);
+  const [status, setStatus] = useState<"loading" | "loaded" | "error">(
+    "loading",
+  );
   const { theme: pageTheme, resolvedTheme } = useTheme();
   const viewerRef = useRef<KiCanvasElement>(null);
 
-  // Prevent hydration mismatch; load the viewer script on first use
+  // Prevent hydration mismatch
   useEffect(() => {
-    ensureKiCanvasScript();
     setMounted(true);
   }, []);
+
+  // Load the viewer script, then wait for the schematic to load. KiCanvas
+  // reports fetch and parse failures only to the console, so a timeout is
+  // how we notice a viewer that will stay blank.
+  useEffect(() => {
+    if (!mounted) return;
+    let cancelled = false;
+    let listening: HTMLElement | null = null;
+    setStatus("loading");
+    const fail = () => {
+      if (!cancelled) setStatus("error");
+    };
+    const timer = setTimeout(fail, LOAD_TIMEOUT_MS);
+    const done = () => {
+      clearTimeout(timer);
+      if (!cancelled) setStatus("loaded");
+    };
+
+    loadKiCanvas().then(
+      () => {
+        if (cancelled) return;
+        const viewer = viewerRef.current;
+        if (!viewer) return;
+        if (viewer.loaded) done();
+        else {
+          listening = viewer;
+          viewer.addEventListener("kicanvas:load", done, { once: true });
+        }
+      },
+      () => {
+        clearTimeout(timer);
+        fail();
+      },
+    );
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      listening?.removeEventListener("kicanvas:load", done);
+    };
+  }, [mounted, attempt, slug, src, content]);
 
   // Determine the KiCanvas theme to use
   // If explicit theme is provided, use it directly
@@ -153,7 +184,14 @@ export function KiCanvas({
         viewer.removeEventListener("kicanvas:load", handleLoad as any);
       };
     }
-  }, [mounted, pageTheme, resolvedTheme, explicitTheme, kicanvasTheme]);
+  }, [
+    mounted,
+    attempt,
+    pageTheme,
+    resolvedTheme,
+    explicitTheme,
+    kicanvasTheme,
+  ]);
 
   // Track Ctrl+C copies from the viewer
   useEffect(() => {
@@ -179,7 +217,7 @@ export function KiCanvas({
     return () => {
       viewer.removeEventListener("keydown", handleKeyDown as any);
     };
-  }, [mounted, onCopy]);
+  }, [mounted, attempt, onCopy]);
 
   // Determine the source URL
   const schematicUrl = slug ? `/api/schematic/${slug}.kicad_sch` : src;
@@ -208,19 +246,49 @@ export function KiCanvas({
   }
 
   return (
-    <kicanvas-embed
-      ref={viewerRef as any}
-      // Raw content takes precedence over src inside the element
-      {...(content ? { content } : { src: schematicUrl })}
-      controls={controls}
-      theme={kicanvasTheme}
-      className={className}
-      style={{
-        width,
-        height,
-        display: "block",
-      }}
-    />
+    <div className={`relative ${className}`} style={{ width, height }}>
+      <kicanvas-embed
+        key={attempt}
+        ref={viewerRef as any}
+        // Raw content takes precedence over src inside the element
+        {...(content ? { content } : { src: schematicUrl })}
+        controls={controls}
+        theme={kicanvasTheme}
+        style={{
+          width: "100%",
+          height: "100%",
+          display: "block",
+        }}
+      />
+      {status === "error" && (
+        <div
+          role="alert"
+          className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background/90 p-4 text-center"
+        >
+          <p className="text-sm text-muted-foreground">
+            The schematic viewer couldn&apos;t load.
+          </p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => setAttempt((n) => n + 1)}
+              className="rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
+            >
+              Retry
+            </button>
+            {schematicUrl && (
+              <a
+                href={schematicUrl}
+                className="rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
+                download
+              >
+                Download schematic
+              </a>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
