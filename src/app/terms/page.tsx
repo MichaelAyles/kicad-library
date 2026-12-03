@@ -41,10 +41,11 @@ export default function TermsPage() {
             <h3 className="text-xl font-semibold mb-3">2.1 Account Creation</h3>
             <p>
               To upload circuits and participate in the community, you must
-              create an account using GitHub OAuth. You are responsible for:
+              create an account (with email, GitHub or Google). You are
+              responsible for:
             </p>
             <ul className="list-disc pl-6 mb-4">
-              <li>Maintaining the security of your GitHub account</li>
+              <li>Maintaining the security of your account and sign-in method</li>
               <li>All activities that occur under your account</li>
               <li>Providing accurate profile information</li>
             </ul>

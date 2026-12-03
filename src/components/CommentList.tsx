@@ -24,7 +24,7 @@ export function CommentList({ circuitId }: CommentListProps) {
     setError(null);
 
     try {
-      const data = await getCircuitComments(circuitId, user?.id);
+      const data = await getCircuitComments(circuitId);
       setComments(data);
     } catch (err) {
       console.error("Failed to load comments:", err);

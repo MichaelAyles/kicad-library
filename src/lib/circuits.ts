@@ -1,4 +1,48 @@
-import { createClient } from "@/lib/supabase/client";
+/**
+ * Circuit data for the browser, from the API worker. The session cookie goes
+ * with every same-origin request, so the API decides what each user may see.
+ */
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+/** The circuit was delisted (HTTP 410). */
+export class CircuitGoneError extends ApiError {
+  constructor() {
+    super(410, "This circuit has been removed");
+    this.name = "CircuitGoneError";
+  }
+}
+
+/** Throw an ApiError with the API's `error` message unless the response is OK. */
+export async function ensureOk(res: Response, fallback: string): Promise<Response> {
+  if (res.ok) return res;
+  if (res.status === 410) throw new CircuitGoneError();
+  let message = fallback;
+  try {
+    const body = (await res.json()) as { error?: unknown; message?: unknown };
+    if (typeof body.error === "string") message = body.error;
+    else if (typeof body.message === "string") message = body.message;
+  } catch {
+    // Not JSON
+  }
+  throw new ApiError(res.status, message);
+}
+
+async function apiJson<T>(path: string, init: RequestInit, fallback: string): Promise<T> {
+  const res = await ensureOk(
+    await fetch(path, { credentials: "same-origin", ...init }),
+    fallback,
+  );
+  return (await res.json()) as T;
+}
 
 /**
  * Shuffle circuits that have equal scores to randomize their order
@@ -79,8 +123,6 @@ export interface Circuit {
   title: string;
   description: string;
   user_id: string;
-  file_path: string;
-  raw_sexpr: string;
   schematic_r2_url: string | null; // R2 URL for processed schematic (KiCanvas-ready)
   tags: string[];
   category: string | null;
@@ -92,9 +134,13 @@ export interface Circuit {
   thumbnail_light_url: string | null;
   thumbnail_dark_url: string | null;
   thumbnail_version: number;
+  status: "public" | "private" | "delisted";
+  /** status === "public" */
   is_public: boolean;
   is_featured: boolean;
   sheet_size: string | null; // A4, A3, A2, or null for auto-detect
+  /** The paper size the processed schematic uses */
+  paper_size: string | null;
   github_owner: string | null;
   github_repo: string | null;
   created_at: string;
@@ -111,240 +157,89 @@ export interface CircuitsResponse {
   total: number;
 }
 
-const supabase = createClient();
-
 export async function getCircuits(
   limit = 12,
   offset = 0,
   sortBy: "copies" | "recent" | "favorites" = "copies",
   excludeImported = false,
 ): Promise<CircuitsResponse> {
-  try {
-    let query = supabase
-      .from("circuits")
-      .select(
-        `*,
-        user:profiles(id, username, avatar_url)`,
-        { count: "exact" },
-      )
-      .eq("is_public", true)
-      .limit(limit)
-      .range(offset, offset + limit - 1);
-
-    // Exclude bulk-imported circuits if requested (circuits with batch_import_id set)
-    if (excludeImported) {
-      console.log(
-        "[getCircuits] Filtering out bulk-imported circuits (batch_import_id IS NULL)",
-      );
-      query = query.is("batch_import_id", null);
-    }
-
-    // Apply sorting
-    if (sortBy === "copies") {
-      query = query.order("copy_count", { ascending: false });
-    } else if (sortBy === "recent") {
-      query = query.order("created_at", { ascending: false });
-    } else if (sortBy === "favorites") {
-      query = query.order("favorite_count", { ascending: false });
-    }
-
-    const { data, error, count } = await query;
-
-    if (error) throw error;
-
-    // Randomize order for circuits with equal scores (ties)
-    const circuits = (data || []) as Circuit[];
-    const shuffledCircuits = shuffleEqualScores(circuits, sortBy);
-
-    return {
-      circuits: shuffledCircuits,
-      total: count || 0,
-    };
-  } catch (error) {
-    console.error("Error fetching circuits:", error);
-    throw error;
-  }
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+    sort: sortBy,
+  });
+  if (excludeImported) params.set("excludeImported", "true");
+  const data = await apiJson<CircuitsResponse>(
+    `/api/circuits?${params}`,
+    {},
+    "Failed to load circuits",
+  );
+  // Randomize order for circuits with equal scores (ties)
+  return {
+    circuits: shuffleEqualScores(data.circuits ?? [], sortBy),
+    total: data.total ?? 0,
+  };
 }
 
-export async function getCircuitBySlug(slug: string): Promise<Circuit | null> {
-  try {
-    // Don't filter by is_public - let RLS policy handle access control
-    // RLS allows: public circuits for everyone, private circuits for owner
-    const { data, error } = await supabase
-      .from("circuits")
-      .select(
-        `*,
-        user:profiles(id, username, avatar_url)`,
-      )
-      .eq("slug", slug)
-      .single();
-
-    if (error) {
-      if (error.code === "PGRST116") {
-        // Not found
-        return null;
-      }
-      throw error;
-    }
-
-    return data as Circuit;
-  } catch (error) {
-    console.error("Error fetching circuit:", error);
-    throw error;
-  }
+export interface CircuitLookup {
+  circuit: Circuit;
+  isFavorited: boolean;
 }
 
 /**
- * @deprecated Use searchCircuits from '@/lib/search' instead for weighted search
- * This function now uses the centralized search API with weighted ranking
+ * A circuit the signed-in user may see (public, or their own), or null.
+ * Throws CircuitGoneError for delisted circuits.
  */
-export async function searchCircuits(
-  query: string,
-  limit = 12,
-  offset = 0,
-): Promise<CircuitsResponse> {
-  try {
-    // Import dynamically to avoid circular dependency
-    const { searchCircuits: centralizedSearch } = await import("@/lib/search");
-
-    const { circuits: results } = await centralizedSearch({
-      query,
-      limit,
-      sort: "relevance",
-    });
-
-    return {
-      circuits: results as unknown as Circuit[],
-      total: results.length,
-    };
-  } catch (error) {
-    console.error("Error searching circuits:", error);
-    throw error;
-  }
+export async function getCircuitBySlug(slug: string): Promise<CircuitLookup | null> {
+  const res = await fetch(`/api/circuits/by-slug/${encodeURIComponent(slug)}`, {
+    credentials: "same-origin",
+    cache: "no-store",
+  });
+  if (res.status === 404) return null;
+  await ensureOk(res, "Failed to load circuit");
+  const body = (await res.json()) as { circuit: Circuit; is_favorited: boolean };
+  return { circuit: body.circuit, isFavorited: body.is_favorited };
 }
 
-/**
- * Atomically increment view count to prevent race conditions
- * Uses database RPC function for atomic increment
- */
+/** The circuit's original S-expression (snippet or full file), as uploaded. */
+export async function getCircuitSource(circuitId: string): Promise<string> {
+  const res = await ensureOk(
+    await fetch(`/api/circuits/${encodeURIComponent(circuitId)}/source`, {
+      credentials: "same-origin",
+    }),
+    "Failed to load the schematic",
+  );
+  return res.text();
+}
+
+/** Count a view (best effort: never blocks the page). */
 export async function incrementViewCount(circuitId: string): Promise<void> {
   try {
-    const { error } = await supabase.rpc("increment_circuit_views", {
-      circuit_id: circuitId,
+    await fetch(`/api/circuits/${encodeURIComponent(circuitId)}/view`, {
+      method: "POST",
+      credentials: "same-origin",
     });
-
-    if (error) throw error;
   } catch (error) {
     console.error("Error incrementing view count:", error);
-    // Silently fail - don't block user experience for analytics
   }
 }
 
-/**
- * Atomically increment copy count to prevent race conditions
- * Uses database RPC function for atomic increment
- */
 export async function incrementCopyCount(circuitId: string): Promise<void> {
-  try {
-    const { error } = await supabase.rpc("increment_circuit_copies", {
-      circuit_id: circuitId,
-    });
-
-    if (error) {
-      console.error("Error incrementing copy count:", error);
-      throw error;
-    }
-  } catch (error) {
-    console.error("Error incrementing copy count:", error);
-    throw error;
-  }
+  await ensureOk(
+    await fetch(`/api/circuits/${encodeURIComponent(circuitId)}/copy`, {
+      method: "POST",
+      credentials: "same-origin",
+    }),
+    "Failed to count the copy",
+  );
 }
 
-/**
- * Check if the current user has favorited a circuit
- */
-export async function checkIfFavorited(
-  circuitId: string,
-  userId: string,
-): Promise<boolean> {
-  try {
-    const { data, error } = await supabase
-      .from("favorites")
-      .select("id")
-      .eq("circuit_id", circuitId)
-      .eq("user_id", userId)
-      .maybeSingle();
-
-    if (error) throw error;
-    return !!data;
-  } catch (error) {
-    console.error("Error checking favorite status:", error);
-    return false;
-  }
-}
-
-/**
- * Add a circuit to user's favorites
- * Triggers automatic favorite_count increment via database trigger
- */
-export async function addFavorite(
-  circuitId: string,
-  userId: string,
-): Promise<void> {
-  try {
-    const { error } = await supabase
-      .from("favorites")
-      .insert({ circuit_id: circuitId, user_id: userId });
-
-    if (error) throw error;
-  } catch (error) {
-    console.error("Error adding favorite:", error);
-    throw error;
-  }
-}
-
-/**
- * Remove a circuit from user's favorites
- * Triggers automatic favorite_count decrement via database trigger
- */
-export async function removeFavorite(
-  circuitId: string,
-  userId: string,
-): Promise<void> {
-  try {
-    const { error } = await supabase
-      .from("favorites")
-      .delete()
-      .eq("circuit_id", circuitId)
-      .eq("user_id", userId);
-
-    if (error) throw error;
-  } catch (error) {
-    console.error("Error removing favorite:", error);
-    throw error;
-  }
-}
-
-/**
- * Toggle favorite status for a circuit
- * Returns the new favorited state
- */
-export async function toggleFavorite(
-  circuitId: string,
-  userId: string,
-): Promise<boolean> {
-  try {
-    const isFavorited = await checkIfFavorited(circuitId, userId);
-
-    if (isFavorited) {
-      await removeFavorite(circuitId, userId);
-      return false;
-    } else {
-      await addFavorite(circuitId, userId);
-      return true;
-    }
-  } catch (error) {
-    console.error("Error toggling favorite:", error);
-    throw error;
-  }
+/** Favourite or unfavourite a circuit; returns the new state. */
+export async function setFavorite(circuitId: string, favorited: boolean): Promise<boolean> {
+  const body = await apiJson<{ favorited: boolean }>(
+    `/api/circuits/${encodeURIComponent(circuitId)}/favorite`,
+    { method: favorited ? "PUT" : "DELETE" },
+    "Failed to update favorite",
+  );
+  return body.favorited;
 }

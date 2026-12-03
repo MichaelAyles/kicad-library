@@ -7,11 +7,10 @@ import Image from "next/image";
 import { Header } from "@/components/Header";
 import { Footer } from "@/components/Footer";
 import { useAuth } from "@/hooks/useAuth";
-import { createClient } from "@/lib/supabase/client";
+import { loginPath } from "@/lib/auth";
 import {
   User as UserIcon,
   Mail,
-  Github,
   Loader,
   Save,
   AlertCircle,
@@ -20,7 +19,6 @@ import {
   Trash2,
 } from "lucide-react";
 import { MarkdownEditor } from "@/components/MarkdownEditor";
-import { apiFetch } from "@/lib/api-fetch";
 
 interface ProfileData {
   username: string;
@@ -30,7 +28,7 @@ interface ProfileData {
 
 export default function SettingsPage() {
   const router = useRouter();
-  const { user, isLoading: authLoading, signOut } = useAuth();
+  const { user, isLoading: authLoading, signOut, refresh } = useAuth();
   const [profile, setProfile] = useState<ProfileData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -41,12 +39,11 @@ export default function SettingsPage() {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState("");
   const [isDeleting, setIsDeleting] = useState(false);
-  const supabase = createClient();
 
   // Redirect if not logged in
   useEffect(() => {
     if (!authLoading && !user) {
-      router.push("/login");
+      router.push(loginPath());
     }
   }, [user, authLoading, router]);
 
@@ -56,15 +53,14 @@ export default function SettingsPage() {
       if (!user) return;
 
       try {
-        const { data, error } = await supabase
-          .from("profiles")
-          .select("username, bio, website")
-          .eq("id", user.id)
-          .single();
-
-        if (error) throw error;
-
-        setProfile(data);
+        const res = await fetch("/api/me/profile", { cache: "no-store" });
+        if (!res.ok) throw new Error(`Failed to load profile (${res.status})`);
+        const data = (await res.json()) as { profile: ProfileData };
+        setProfile({
+          username: data.profile.username,
+          bio: data.profile.bio,
+          website: data.profile.website,
+        });
       } catch (error) {
         console.error("Error loading profile:", error);
         setMessage({ type: "error", text: "Failed to load profile" });
@@ -74,7 +70,7 @@ export default function SettingsPage() {
     };
 
     loadProfile();
-  }, [user, supabase]);
+  }, [user]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -84,30 +80,23 @@ export default function SettingsPage() {
     setMessage(null);
 
     try {
-      const { error } = await supabase
-        .from("profiles")
-        .update({
+      const res = await fetch("/api/me/profile", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
           username: profile.username.trim(),
           bio: profile.bio?.trim() || null,
           website: profile.website?.trim() || null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", user.id);
-
-      if (error) {
-        // Check for unique constraint violation
-        if (error.code === "23505") {
-          throw new Error("Username is already taken");
-        }
-        throw error;
+        }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || "Failed to save profile");
       }
 
       setMessage({ type: "success", text: "Profile updated successfully!" });
-
-      // Refresh after 1.5 seconds to show updated data
-      setTimeout(() => {
-        router.refresh();
-      }, 1500);
+      // The header shows the username from the session
+      await refresh();
     } catch (error: any) {
       console.error("Error saving profile:", error);
       setMessage({
@@ -130,7 +119,7 @@ export default function SettingsPage() {
 
     try {
       // Call API endpoint to delete account and all data
-      const response = await apiFetch("/api/user/delete", {
+      const response = await fetch("/api/user/delete", {
         method: "DELETE",
       });
 
@@ -166,9 +155,8 @@ export default function SettingsPage() {
     );
   }
 
-  // Display details from the identity provider (GitHub login, avatar, name)
-  const githubUsername = user.username;
-  const githubAvatar = user.avatarUrl;
+  // Avatar and name from the sign-in provider
+  const avatarUrl = user.avatarUrl;
   const fullName = user.name;
 
   return (
@@ -198,9 +186,9 @@ export default function SettingsPage() {
           <div className="bg-card border rounded-lg p-6 mb-6">
             <h2 className="text-xl font-semibold mb-4">Profile Picture</h2>
             <div className="flex items-center gap-4">
-              {githubAvatar ? (
+              {avatarUrl ? (
                 <Image
-                  src={githubAvatar}
+                  src={avatarUrl}
                   alt={fullName || "Profile"}
                   width={80}
                   height={80}
@@ -213,19 +201,9 @@ export default function SettingsPage() {
               )}
               <div className="flex-1">
                 <p className="text-sm text-muted-foreground">
-                  Your profile picture is synced from GitHub
+                  Your profile picture comes from the account you signed in
+                  with (e.g. GitHub or Google)
                 </p>
-                {githubUsername && (
-                  <a
-                    href={`https://github.com/${githubUsername}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-sm text-primary hover:underline inline-flex items-center gap-1 mt-1"
-                  >
-                    <Github className="w-3 h-3" />
-                    Update on GitHub
-                  </a>
-                )}
               </div>
             </div>
           </div>
@@ -364,24 +342,6 @@ export default function SettingsPage() {
             </div>
           </form>
 
-          {/* GitHub Connection Info */}
-          {githubUsername && (
-            <div className="mt-6 p-4 border border-blue-500/20 bg-blue-500/5 rounded-lg">
-              <div className="flex items-start gap-3">
-                <Github className="w-5 h-5 text-blue-500 mt-0.5 flex-shrink-0" />
-                <div className="flex-1">
-                  <h3 className="font-medium mb-1">Connected to GitHub</h3>
-                  <p className="text-sm text-muted-foreground">
-                    You&apos;re signed in with GitHub as{" "}
-                    <span className="text-foreground font-medium">
-                      @{githubUsername}
-                    </span>
-                    . Your profile picture and email are synced automatically.
-                  </p>
-                </div>
-              </div>
-            </div>
-          )}
 
           {/* Delete Account Section */}
           <div className="mt-8 p-6 border border-destructive/30 bg-destructive/5 rounded-lg">

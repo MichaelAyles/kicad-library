@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Header } from "@/components/Header";
 import { Footer } from "@/components/Footer";
 import { useAuth } from "@/hooks/useAuth";
-import { isAdmin } from "@/lib/admin";
+import { loginPath } from "@/lib/auth";
 import {
   AlertTriangle,
   Trash2,
@@ -25,7 +25,6 @@ import {
 import Image from "next/image";
 import Link from "next/link";
 import { ThumbnailRegenerator } from "@/components/ThumbnailRegenerator";
-import { apiFetch } from "@/lib/api-fetch";
 
 interface FlaggedCircuit {
   id: string;
@@ -70,12 +69,11 @@ export default function AdminDashboard() {
       if (authLoading) return;
 
       if (!user) {
-        router.push("/login");
+        router.push(loginPath());
         return;
       }
 
-      const adminStatus = await isAdmin(user);
-      if (!adminStatus) {
+      if (!user.isAdmin) {
         alert("Unauthorized - Admin access required");
         router.push("/");
         return;
@@ -95,59 +93,12 @@ export default function AdminDashboard() {
       setIsLoading(true);
 
       try {
-        const { createClient } = await import("@/lib/supabase/client");
-        const supabase = createClient();
-
-        // Fetch flags with circuit and user info
-        const { data, error } = await supabase
-          .from("circuit_flags")
-          .select(
-            `
-            id,
-            circuit_id,
-            reason,
-            details,
-            status,
-            created_at,
-            circuits:circuit_id (
-              id,
-              slug,
-              title,
-              user_id,
-              profiles:user_id (
-                username
-              )
-            )
-          `,
-          )
-          .order("created_at", { ascending: false });
-
-        if (error) {
-          console.error("Error fetching flags:", error);
-          throw error;
+        const response = await fetch("/api/admin/flags", { cache: "no-store" });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(data.error || "Failed to load flags");
         }
-
-        // Transform the data to match our interface
-        const transformedFlags = (data || []).map((flag: any) => ({
-          id: flag.id,
-          circuit_id: flag.circuit_id,
-          reason: flag.reason,
-          details: flag.details,
-          status: flag.status,
-          created_at: flag.created_at,
-          circuit: flag.circuits
-            ? {
-                id: flag.circuits.id,
-                slug: flag.circuits.slug,
-                title: flag.circuits.title,
-                user: flag.circuits.profiles
-                  ? {
-                      username: flag.circuits.profiles.username,
-                    }
-                  : null,
-              }
-            : null,
-        }));
+        const transformedFlags = data.flags ?? [];
 
         setFlags(transformedFlags);
       } catch (error) {
@@ -171,7 +122,7 @@ export default function AdminDashboard() {
     }
 
     try {
-      const response = await apiFetch("/api/admin/delete-circuit", {
+      const response = await fetch("/api/admin/delete-circuit", {
         method: "DELETE",
         headers: {
           "Content-Type": "application/json",
@@ -203,7 +154,7 @@ export default function AdminDashboard() {
     }
 
     try {
-      const response = await apiFetch("/api/admin/update-flag", {
+      const response = await fetch("/api/admin/update-flag", {
         method: "PUT",
         headers: {
           "Content-Type": "application/json",
@@ -250,7 +201,7 @@ export default function AdminDashboard() {
     try {
       for (const flagId of Array.from(selectedFlags)) {
         try {
-          const response = await apiFetch("/api/admin/update-flag", {
+          const response = await fetch("/api/admin/update-flag", {
             method: "PUT",
             headers: {
               "Content-Type": "application/json",
@@ -309,7 +260,7 @@ export default function AdminDashboard() {
         if (!flag?.circuit) continue;
 
         try {
-          const response = await apiFetch("/api/admin/delete-circuit", {
+          const response = await fetch("/api/admin/delete-circuit", {
             method: "DELETE",
             headers: {
               "Content-Type": "application/json",
@@ -370,19 +321,12 @@ export default function AdminDashboard() {
 
     const loadGlobalStats = async () => {
       try {
-        const { createClient } = await import("@/lib/supabase/client");
-        const supabase = createClient();
-
-        const { data, error } = await supabase
-          .from("global_stats")
-          .select("*")
-          .eq("id", 1)
-          .single();
-
-        if (error) {
-          console.error("Error loading global stats:", error);
+        const response = await fetch("/api/admin/stats", { cache: "no-store" });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          console.error("Error loading global stats:", data.error);
         } else {
-          setGlobalStats(data);
+          setGlobalStats(data.stats);
         }
       } catch (error) {
         console.error("Failed to load global stats:", error);
@@ -402,7 +346,7 @@ export default function AdminDashboard() {
     setIsSyncingStats(true);
 
     try {
-      const response = await apiFetch("/api/admin/sync-stats", {
+      const response = await fetch("/api/admin/sync-stats", {
         method: "POST",
       });
 
@@ -429,7 +373,7 @@ export default function AdminDashboard() {
     const loadUsers = async () => {
       setIsLoadingUsers(true);
       try {
-        const response = await apiFetch("/api/admin/delete-user", {
+        const response = await fetch("/api/admin/delete-user", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -468,7 +412,7 @@ export default function AdminDashboard() {
     }
 
     try {
-      const response = await apiFetch("/api/admin/delete-user", {
+      const response = await fetch("/api/admin/delete-user", {
         method: "DELETE",
         headers: {
           "Content-Type": "application/json",

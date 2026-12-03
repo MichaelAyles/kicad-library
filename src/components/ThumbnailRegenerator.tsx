@@ -8,19 +8,68 @@ import {
   AlertTriangle,
   Trash2,
 } from "lucide-react";
-import { captureThumbnails } from "@/lib/thumbnail";
+import { captureThumbnails, dataURLtoBlob } from "@/lib/thumbnail";
+import { getCircuitSource } from "@/lib/circuits";
 import { KiCanvas, KiCanvasCard } from "@/components/KiCanvas";
-import { apiFetch } from "@/lib/api-fetch";
 
 interface Circuit {
   id: string;
   slug: string;
   title: string;
   user_id: string;
-  raw_sexpr?: string; // Make optional, load lazily
   thumbnail_light_url: string | null;
   thumbnail_dark_url: string | null;
   thumbnail_version?: number;
+}
+
+interface ImporterCircuitsPage {
+  circuits: Circuit[];
+  total: number;
+  withThumbnails: number;
+  withoutThumbnails: number;
+}
+
+/** A page of the importer account's circuits (admin API; never delisted). */
+async function fetchImporterCircuits(
+  offset: number,
+  limit: number,
+  missingOnly = false,
+): Promise<ImporterCircuitsPage> {
+  const params = new URLSearchParams({
+    offset: String(offset),
+    limit: String(limit),
+  });
+  if (missingOnly) params.set("missing", "1");
+  const response = await fetch(`/api/admin/importer-circuits?${params}`, {
+    cache: "no-store",
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || "Failed to load circuits");
+  }
+  return data as ImporterCircuitsPage;
+}
+
+/** Upload a circuit's regenerated thumbnails as PNG files. */
+async function uploadRegeneratedThumbnails(
+  circuit: Circuit,
+  light: string,
+  dark: string,
+): Promise<{ lightUrl: string; darkUrl: string; version: number }> {
+  const form = new FormData();
+  form.set("circuitId", circuit.id);
+  form.set("userId", circuit.user_id);
+  form.set("light", dataURLtoBlob(light), "light.png");
+  form.set("dark", dataURLtoBlob(dark), "dark.png");
+  const response = await fetch("/api/admin/regenerate-thumbnail", {
+    method: "POST",
+    body: form,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.error || "Failed to upload thumbnails");
+  }
+  return data;
 }
 
 interface ProcessingResult {
@@ -55,92 +104,28 @@ export function ThumbnailRegenerator() {
   const lightContainerRef = useRef<HTMLDivElement>(null);
   const darkContainerRef = useRef<HTMLDivElement>(null);
 
-  // Fetch thumbnail statistics from database
-  const fetchThumbnailStats = async (importerUserId: string) => {
+  const applyCounts = (page: ImporterCircuitsPage) => {
+    setTotalCount(page.total);
+    setWithThumbnailsCount(page.withThumbnails);
+    setWithoutThumbnailsCount(page.withoutThumbnails);
+  };
+
+  // Refresh the thumbnail statistics
+  const fetchThumbnailStats = async () => {
     try {
-      const { createClient } = await import("@/lib/supabase/client");
-      const supabase = createClient();
-
-      // Get count with thumbnails
-      const { count: withThumbsCount } = await supabase
-        .from("circuits")
-        .select("*", { count: "exact", head: true })
-        .eq("user_id", importerUserId)
-        .not("thumbnail_light_url", "is", null)
-        .not("thumbnail_dark_url", "is", null);
-
-      // Get count without thumbnails
-      const { count: withoutThumbsCount } = await supabase
-        .from("circuits")
-        .select("*", { count: "exact", head: true })
-        .eq("user_id", importerUserId)
-        .or("thumbnail_light_url.is.null,thumbnail_dark_url.is.null");
-
-      setWithThumbnailsCount(withThumbsCount || 0);
-      setWithoutThumbnailsCount(withoutThumbsCount || 0);
+      applyCounts(await fetchImporterCircuits(0, 1));
     } catch (error) {
       console.error("Error fetching thumbnail stats:", error);
     }
   };
 
-  // Fetch circuits from circuitsnips-importer user (paginated, without raw_sexpr)
+  // Fetch the first page of the importer's circuits
   useEffect(() => {
     const fetchInitialCircuits = async () => {
       try {
-        const { createClient } = await import("@/lib/supabase/client");
-        const supabase = createClient();
-
-        // First, get the circuitsnips-importer user ID
-        const { data: importerUser, error: userError } = await supabase
-          .from("profiles")
-          .select("id")
-          .eq("username", "circuitsnips-importer")
-          .single();
-
-        if (userError) {
-          console.error("Error fetching importer user:", userError);
-          throw userError;
-        }
-
-        if (!importerUser) {
-          console.log("No circuitsnips-importer user found");
-          setCircuits([]);
-          setResults([]);
-          setIsLoading(false);
-          return;
-        }
-
-        // Get total count
-        const { count, error: countError } = await supabase
-          .from("circuits")
-          .select("*", { count: "exact", head: true })
-          .eq("user_id", importerUser.id);
-
-        if (countError) {
-          console.error("Error getting count:", countError);
-        } else {
-          setTotalCount(count || 0);
-        }
-
-        // Fetch thumbnail statistics
-        await fetchThumbnailStats(importerUser.id);
-
-        // Fetch first page of circuits WITHOUT raw_sexpr (much lighter)
-        const { data, error } = await supabase
-          .from("circuits")
-          .select(
-            "id, slug, title, user_id, thumbnail_light_url, thumbnail_dark_url, thumbnail_version",
-          )
-          .eq("user_id", importerUser.id)
-          .order("created_at", { ascending: false })
-          .range(0, PAGE_SIZE - 1);
-
-        if (error) {
-          console.error("Error fetching circuits:", error);
-          throw error;
-        }
-
-        const circuits = data || [];
+        const page = await fetchImporterCircuits(0, PAGE_SIZE);
+        applyCounts(page);
+        const circuits = page.circuits ?? [];
         setCircuits(circuits);
         setResults(
           circuits.map((c) => ({
@@ -166,34 +151,8 @@ export function ThumbnailRegenerator() {
 
     setIsLoadingMore(true);
     try {
-      const { createClient } = await import("@/lib/supabase/client");
-      const supabase = createClient();
-
-      // Get the importer user ID
-      const { data: importerUser } = await supabase
-        .from("profiles")
-        .select("id")
-        .eq("username", "circuitsnips-importer")
-        .single();
-
-      if (!importerUser) return;
-
-      // Fetch next page
-      const { data, error } = await supabase
-        .from("circuits")
-        .select(
-          "id, slug, title, user_id, thumbnail_light_url, thumbnail_dark_url",
-        )
-        .eq("user_id", importerUser.id)
-        .order("created_at", { ascending: false })
-        .range(circuits.length, circuits.length + PAGE_SIZE - 1);
-
-      if (error) {
-        console.error("Error loading more circuits:", error);
-        throw error;
-      }
-
-      const newCircuits = data || [];
+      const page = await fetchImporterCircuits(circuits.length, PAGE_SIZE);
+      const newCircuits = page.circuits ?? [];
       setCircuits((prev) => [...prev, ...newCircuits]);
       setResults((prev) => [
         ...prev,
@@ -221,30 +180,10 @@ export function ThumbnailRegenerator() {
     );
 
     try {
-      // Lazy load raw_sexpr if not already loaded
-      let raw_sexpr = circuit.raw_sexpr;
-      if (!raw_sexpr) {
-        const { createClient } = await import("@/lib/supabase/client");
-        const supabase = createClient();
-        const { data, error } = await supabase
-          .from("circuits")
-          .select("raw_sexpr")
-          .eq("id", circuit.id)
-          .single();
-
-        if (error || !data || !data.raw_sexpr) {
-          throw new Error("Failed to load circuit data");
-        }
-        raw_sexpr = data.raw_sexpr;
-        // Update the circuit in state
-        setCircuits((prev) =>
-          prev.map((c, i) => (i === index ? { ...c, raw_sexpr } : c)),
-        );
-      }
-
-      if (!raw_sexpr) {
-        throw new Error("Circuit data is missing");
-      }
+      // The original upload, to check it before rendering
+      const raw_sexpr = await getCircuitSource(circuit.id).catch(() => {
+        throw new Error("Failed to load circuit data");
+      });
 
       // Validate the circuit data is a valid KiCad S-expression
       const trimmedData = raw_sexpr.trim();
@@ -297,25 +236,11 @@ export function ThumbnailRegenerator() {
       }
 
       // Upload thumbnails via admin API
-      const response = await apiFetch("/api/admin/regenerate-thumbnail", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          circuitId: circuit.id,
-          userId: circuit.user_id,
-          lightThumbBase64: thumbnailResult.light,
-          darkThumbBase64: thumbnailResult.dark,
-        }),
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || "Failed to upload thumbnails");
-      }
-
-      const result = await response.json();
+      const result = await uploadRegeneratedThumbnails(
+        circuit,
+        thumbnailResult.light,
+        thumbnailResult.dark,
+      );
 
       // Update status to success
       setResults((prev) =>
@@ -399,18 +324,8 @@ export function ThumbnailRegenerator() {
       `Processing complete!\n✅ Success: ${successCount}\n❌ Failed: ${errorCount}\n📊 Total: ${processed}`,
     );
 
-    // Refresh thumbnail statistics from database
-    const { createClient } = await import("@/lib/supabase/client");
-    const supabase = createClient();
-    const { data: importerUser } = await supabase
-      .from("profiles")
-      .select("id")
-      .eq("username", "circuitsnips-importer")
-      .single();
-
-    if (importerUser) {
-      await fetchThumbnailStats(importerUser.id);
-    }
+    // Refresh thumbnail statistics
+    await fetchThumbnailStats();
   };
 
   const startProcessAllWithoutThumbnails = async () => {
@@ -426,66 +341,20 @@ export function ThumbnailRegenerator() {
     setIsProcessing(true);
 
     try {
-      const { createClient } = await import("@/lib/supabase/client");
-      const supabase = createClient();
-
-      // Get the importer user ID
-      const { data: importerUser } = await supabase
-        .from("profiles")
-        .select("id")
-        .eq("username", "circuitsnips-importer")
-        .single();
-
-      if (!importerUser) {
-        alert("Could not find circuitsnips-importer user");
-        return;
-      }
-
-      // Fetch circuits based on mode (fetch ALL using pagination to bypass 1000 limit)
-      const allCircuits: Array<{
-        id: string;
-        slug: string;
-        title: string;
-        user_id: string;
-      }> = [];
-      let hasMoreToFetch = true;
-      let offset = 0;
-      const batchSize = 1000; // Fetch in batches of 1000
-
-      while (hasMoreToFetch) {
-        let query = supabase
-          .from("circuits")
-          .select("id, slug, title, user_id")
-          .eq("user_id", importerUser.id)
-          .order("created_at", { ascending: false })
-          .range(offset, offset + batchSize - 1);
-
-        // Only filter for missing thumbnails if not in "all" mode
-        if (!isAllMode) {
-          query = query.or(
-            "thumbnail_light_url.is.null,thumbnail_dark_url.is.null",
-          );
-        }
-
-        const { data, error } = await query;
-
-        if (error) {
+      // Fetch every matching circuit, a page at a time
+      const allCircuits: Circuit[] = [];
+      const batchSize = 1000;
+      for (let offset = 0; ; offset += batchSize) {
+        let page: ImporterCircuitsPage;
+        try {
+          page = await fetchImporterCircuits(offset, batchSize, !isAllMode);
+        } catch (error) {
           console.error("Error fetching circuits:", error);
           alert("Failed to fetch circuits");
           return;
         }
-
-        if (data && data.length > 0) {
-          allCircuits.push(...data);
-          offset += batchSize;
-
-          // If we got less than batchSize, we've reached the end
-          if (data.length < batchSize) {
-            hasMoreToFetch = false;
-          }
-        } else {
-          hasMoreToFetch = false;
-        }
+        allCircuits.push(...page.circuits);
+        if (page.circuits.length < batchSize) break;
       }
 
       if (allCircuits.length === 0) {
@@ -533,32 +402,19 @@ export function ThumbnailRegenerator() {
         );
 
         try {
-          // Fetch the raw_sexpr for this circuit
-          const { data: circuitData, error: fetchError } = await supabase
-            .from("circuits")
-            .select("raw_sexpr")
-            .eq("id", circuit.id)
-            .single();
-
-          if (fetchError || !circuitData || !circuitData.raw_sexpr) {
+          // The original upload, to check it before rendering
+          const raw_sexpr = await getCircuitSource(circuit.id).catch(() => {
             throw new Error("Failed to load circuit data");
-          }
-
-          const raw_sexpr = circuitData.raw_sexpr;
-
-          // Create a temporary circuit object for processing
-          const tempCircuit: Circuit = {
-            ...circuit,
-            raw_sexpr,
-            thumbnail_light_url: null,
-            thumbnail_dark_url: null,
-          };
+          });
 
           // Add to circuits state temporarily for KiCanvas rendering
           setCircuits((prev) => {
             const exists = prev.find((c) => c.id === circuit.id);
             if (exists) return prev;
-            return [...prev, tempCircuit];
+            return [
+              ...prev,
+              { ...circuit, thumbnail_light_url: null, thumbnail_dark_url: null },
+            ];
           });
 
           // Validate the circuit data
@@ -595,25 +451,11 @@ export function ThumbnailRegenerator() {
           }
 
           // Upload thumbnails
-          const response = await apiFetch("/api/admin/regenerate-thumbnail", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              circuitId: circuit.id,
-              userId: circuit.user_id,
-              lightThumbBase64: thumbnailResult.light,
-              darkThumbBase64: thumbnailResult.dark,
-            }),
-          });
-
-          if (!response.ok) {
-            const errorData = await response.json();
-            throw new Error(errorData.error || "Failed to upload thumbnails");
-          }
-
-          const result = await response.json();
+          const result = await uploadRegeneratedThumbnails(
+            circuit,
+            thumbnailResult.light,
+            thumbnailResult.dark,
+          );
 
           // Update status to success
           setResults((prev) =>
@@ -651,10 +493,8 @@ export function ThumbnailRegenerator() {
         `Processing complete!\nSuccess: ${successCount}\nFailed: ${errorCount}`,
       );
 
-      // Refresh thumbnail statistics from database (reuse existing importerUser from line 387)
-      if (importerUser) {
-        await fetchThumbnailStats(importerUser.id);
-      }
+      // Refresh thumbnail statistics
+      await fetchThumbnailStats();
     } catch (error: any) {
       console.error("Error in batch processing:", error);
       alert(`Error: ${error.message}`);
@@ -704,7 +544,7 @@ export function ThumbnailRegenerator() {
     setIsDeletingAll(true);
 
     try {
-      const response = await apiFetch("/api/admin/delete-all-thumbnails", {
+      const response = await fetch("/api/admin/delete-all-thumbnails", {
         method: "DELETE",
       });
 

@@ -1,37 +1,40 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { useRouter } from "next/navigation";
 import { Loader } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 
+/** Only same-origin paths; the worker validates this again. */
+function returnToParam(): string {
+  const value = new URLSearchParams(window.location.search).get("returnTo");
+  return value && value.startsWith("/") && !value.startsWith("//") ? value : "/";
+}
+
 /**
- * Sends the visitor to the hosted AuthKit sign-in or sign-up page (WorkOS
- * build). Used by /login and /signup, and by the password-reset pages, since
- * AuthKit handles resets itself. Signed-in visitors go to the homepage.
+ * Sends the visitor to the hosted AuthKit sign-in or sign-up page. Used by
+ * /login and /signup, and by the old password-reset URLs, since AuthKit
+ * handles resets itself. Signed-in visitors go on to `?returnTo` (or home).
  */
-export function HostedAuthRedirect({
-  mode,
-}: {
-  mode: "sign-in" | "sign-up";
-}) {
-  const router = useRouter();
+export function HostedAuthRedirect({ mode }: { mode: "sign-in" | "sign-up" }) {
   const { user, isLoading, error, signIn, signUp } = useAuth();
   const started = useRef(false);
 
+  const start = () => {
+    const returnTo = returnToParam();
+    return mode === "sign-up" ? signUp({ returnTo }) : signIn({ returnTo });
+  };
+
   useEffect(() => {
-    if (isLoading) return;
+    if (isLoading || started.current) return;
     if (user) {
-      router.replace("/");
+      window.location.replace(returnToParam());
       return;
     }
-    // Don't loop back to AuthKit if signing in just failed (e.g. /api/me)
-    if (error || started.current) return;
+    if (error) return;
     started.current = true;
-    (mode === "sign-up" ? signUp() : signIn()).catch((err) =>
-      console.error("Failed to start sign-in:", err),
-    );
-  }, [isLoading, user, error, mode, router, signIn, signUp]);
+    void start();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isLoading, user, error]);
 
   return (
     <div className="min-h-[60vh] flex items-center justify-center px-4">
@@ -41,7 +44,7 @@ export function HostedAuthRedirect({
             <p className="mb-4 text-destructive">{error}</p>
             <button
               type="button"
-              onClick={() => (mode === "sign-up" ? signUp() : signIn())}
+              onClick={() => void start()}
               className="px-4 py-2 bg-primary text-primary-foreground rounded-md font-medium hover:bg-primary/90 transition-colors"
             >
               Try again

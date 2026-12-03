@@ -1,67 +1,63 @@
 /**
- * Module-level access to the session for code outside React (apiFetch, the
- * Supabase client's accessToken callback, lib helpers).
- *
- * Supabase: read straight from the Supabase browser client's session.
- * WorkOS: the provider registers a bridge once AuthKit has initialised; calls
- * made before that wait for it (briefly), then resolve as signed out.
+ * The session lives in an HttpOnly cookie set by the API worker
+ * (/api/auth/*), so the browser never sees a token: it asks /api/me who is
+ * signed in, and every same-origin fetch carries the cookie.
  */
-import type { AppUser } from "./types";
-import { AUTH_PROVIDER } from "./config";
-import { mapSupabaseUser } from "./supabase-user";
+import type { AppUser, SignInOptions } from "./types";
 
-interface AuthBridge {
-  getAccessToken: () => Promise<string | null>;
-  getUser: () => AppUser | null;
-}
+let current: Promise<AppUser | null> | null = null;
 
-let bridge: AuthBridge | null = null;
-let waiters: Array<(b: AuthBridge | null) => void> = [];
-
-/** Called by the WorkOS provider when AuthKit is ready (null on unmount). */
-export function registerAuthBridge(next: AuthBridge | null) {
-  bridge = next;
-  if (next) {
-    waiters.forEach((resolve) => resolve(next));
-    waiters = [];
-  }
-}
-
-function waitForBridge(timeoutMs = 10_000): Promise<AuthBridge | null> {
-  if (bridge || typeof window === "undefined") return Promise.resolve(bridge);
-  return new Promise((resolve) => {
-    const done = (b: AuthBridge | null) => {
-      clearTimeout(timer);
-      resolve(b);
-    };
-    const timer = setTimeout(() => {
-      waiters = waiters.filter((w) => w !== done);
-      resolve(null);
-    }, timeoutMs);
-    waiters.push(done);
+async function fetchMe(): Promise<AppUser | null> {
+  const res = await fetch("/api/me", {
+    credentials: "same-origin",
+    cache: "no-store",
   });
+  if (!res.ok) throw new Error(`Couldn't check your session (${res.status})`);
+  const body = (await res.json()) as { user: AppUser | null };
+  return body.user ?? null;
 }
 
-/** The current access token (refreshed if needed), or null if signed out. */
-export async function getAccessToken(): Promise<string | null> {
-  if (AUTH_PROVIDER === "workos") {
-    const b = await waitForBridge();
-    return b ? b.getAccessToken() : null;
+/** The signed-in user, or null. One /api/me request per page load. */
+export function getCurrentUser(opts: { refresh?: boolean } = {}): Promise<AppUser | null> {
+  if (!current || opts.refresh) {
+    const request = fetchMe();
+    current = request;
+    // Let a failed check be retried
+    request.catch(() => {
+      if (current === request) current = null;
+    });
   }
-  const { createClient } = await import("@/lib/supabase/client");
-  const { data } = await createClient().auth.getSession();
-  return data.session?.access_token ?? null;
+  return current;
 }
 
-/** The signed-in user, or null. */
-export async function getCurrentUser(): Promise<AppUser | null> {
-  if (AUTH_PROVIDER === "workos") {
-    const b = await waitForBridge();
-    return b ? b.getUser() : null;
+function currentPath(): string {
+  const { pathname, search, hash } = window.location;
+  return `${pathname}${search}${hash}`;
+}
+
+/** URL of the worker's sign-in redirect (the server validates returnTo). */
+export function signInUrl(mode: "sign-in" | "sign-up", opts: SignInOptions = {}): string {
+  const params = new URLSearchParams({ returnTo: opts.returnTo ?? currentPath() });
+  if (mode === "sign-up") params.set("screen", "sign-up");
+  return `/api/auth/login?${params}`;
+}
+
+/** Ends the session here and at WorkOS, then leaves the page. */
+export async function signOutAndLeave(): Promise<void> {
+  const res = await fetch("/api/auth/logout", {
+    method: "POST",
+    credentials: "same-origin",
+  });
+  current = Promise.resolve(null);
+  let target = "/";
+  if (res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { redirectTo?: string };
+    if (typeof body.redirectTo === "string") target = body.redirectTo;
   }
-  const { createClient } = await import("@/lib/supabase/client");
-  const {
-    data: { user },
-  } = await createClient().auth.getUser();
-  return user ? mapSupabaseUser(user) : null;
+  window.location.assign(target);
+}
+
+/** /login, returning to this page after signing in. */
+export function loginPath(): string {
+  return `/login?${new URLSearchParams({ returnTo: currentPath() })}`;
 }

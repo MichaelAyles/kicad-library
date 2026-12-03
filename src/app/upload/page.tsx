@@ -15,6 +15,7 @@ import {
 import { Header } from "@/components/Header";
 import { Footer } from "@/components/Footer";
 import { useAuth } from "@/hooks/useAuth";
+import { loginPath } from "@/lib/auth";
 import { KiCanvas } from "@/components/KiCanvas";
 import { MarkdownEditor } from "@/components/MarkdownEditor";
 import {
@@ -29,7 +30,6 @@ import {
 } from "@/lib/kicad-parser";
 import { captureThumbnails, uploadThumbnailsToR2 } from "@/lib/thumbnail";
 import { MAX_RAW_SEXPR_BYTES } from "@/lib/circuit-limits";
-import { apiFetch } from "@/lib/api-fetch";
 
 const KICANVAS_HEIGHT = "350px";
 
@@ -68,7 +68,7 @@ export default function UploadPage() {
   // Redirect if not logged in
   useEffect(() => {
     if (!authLoading && !user) {
-      router.push("/login");
+      router.push(loginPath());
     }
   }, [user, authLoading, router]);
 
@@ -265,7 +265,7 @@ export default function UploadPage() {
     let circuit: { id: string; slug: string };
     try {
       setUploadProgress("Creating circuit...");
-      const response = await apiFetch("/api/circuits", {
+      const response = await fetch("/api/circuits", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -276,6 +276,11 @@ export default function UploadPage() {
           license,
           is_public: isPublic,
           sheet_size: sheetSizeOverride, // null = auto-detect
+          // What auto-detect chose, so the server needn't parse the file
+          paper_size: sheetSizeResult?.size ?? null,
+          component_count: metadata?.stats.componentCount ?? 0,
+          wire_count: metadata?.stats.wireCount ?? 0,
+          net_count: metadata?.stats.netCount ?? 0,
           raw_sexpr: sexpr, // Original format (snippet or full file as entered)
           slug,
         }),

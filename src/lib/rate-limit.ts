@@ -2,12 +2,9 @@
  * Simple in-memory rate limiter
  *
  * IMPORTANT: This is a basic implementation for MVP.
- * For production with multiple serverless instances, use:
- * - Upstash Redis (@upstash/ratelimit)
- * - Vercel KV
- * - Or another distributed rate limiting solution
- *
- * This implementation will only work within a single serverless instance.
+ * Counters live in memory per Worker isolate, so this is a per-instance
+ * limit; a global one would need Cloudflare's Rate Limiting binding or a
+ * Durable Object.
  */
 
 interface RateLimitEntry {

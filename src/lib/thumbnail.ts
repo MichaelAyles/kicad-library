@@ -6,7 +6,6 @@
  */
 
 import html2canvas from "html2canvas";
-import { apiFetch } from "@/lib/api-fetch";
 
 // Configuration constants
 export const THUMBNAIL_CONFIG = {
@@ -373,7 +372,7 @@ export function dataURLtoBlob(dataURL: string): Blob {
 }
 
 /**
- * Upload both thumbnails to R2 storage in a single request.
+ * Upload both thumbnails (as PNG files) in a single request.
  *
  * The server reserves the next unused version, writes both images under it,
  * points the circuit at them and records the version in thumbnail_history
@@ -385,21 +384,20 @@ export async function uploadThumbnailsToR2(
   darkDataUrl: string,
   options: { historyNote?: string } = {},
 ): Promise<{ light: string; dark: string; version: number }> {
-  const response = await apiFetch("/api/upload-thumbnail", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      circuitId,
-      lightDataUrl,
-      darkDataUrl,
-      historyNote: options.historyNote,
-    }),
-  });
+  const form = new FormData();
+  form.set("circuitId", circuitId);
+  form.set("light", dataURLtoBlob(lightDataUrl), "light.png");
+  form.set("dark", dataURLtoBlob(darkDataUrl), "dark.png");
+  if (options.historyNote) form.set("historyNote", options.historyNote);
 
-  const data = await response.json();
+  const response = await fetch("/api/upload-thumbnail", {
+    method: "POST",
+    body: form,
+  });
+  const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
-    throw new Error(`Failed to upload thumbnails: ${data.error}`);
+    throw new Error(`Failed to upload thumbnails: ${data.error ?? response.status}`);
   }
 
   return { light: data.urls.light, dark: data.urls.dark, version: data.version };
