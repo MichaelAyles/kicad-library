@@ -10,7 +10,7 @@
 import { Hono } from "hono";
 import type { AppEnv, Env } from "./env";
 import { serveAssetFallback } from "./assets";
-import { rateLimit, sameOriginWrites } from "./middleware";
+import { bodyLimit, rateLimit, sameOriginWrites } from "./middleware";
 import adminRoutes from "./routes/admin";
 import authRoutes from "./routes/auth";
 import circuitRoutes from "./routes/circuits";
@@ -23,6 +23,7 @@ export const app = new Hono<AppEnv>();
 
 app.use("/api/*", sameOriginWrites());
 app.use("/api/*", rateLimit());
+app.use("/api/*", bodyLimit());
 
 app.route("/", authRoutes);
 app.route("/", publicRoutes);

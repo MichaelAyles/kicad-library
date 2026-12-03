@@ -44,7 +44,7 @@ import {
   type CircuitRow,
   type CircuitWithUserRow,
 } from "../db";
-import { edgeCache } from "../middleware";
+import { canonicalUrl, edgeCache } from "../middleware";
 import { createCircuitStorage } from "../r2";
 import { requestRebuild } from "../rebuild";
 
@@ -198,10 +198,12 @@ const LIST_SORTS: Record<string, string> = {
 
 circuitRoutes.get("/api/circuits", edgeCache(), async (c) => {
   try {
-    const limit = Math.min(Math.max(parseInt(c.req.query("limit") || "12", 10) || 12, 1), 100);
-    const offset = Math.max(parseInt(c.req.query("offset") || "0", 10) || 0, 0);
-    const order = LIST_SORTS[c.req.query("sort") || "copies"] ?? "c.copy_count";
-    const excludeImported = c.req.query("excludeImported") === "true";
+    // The same normalised parameters the cache key is made of
+    const p = canonicalUrl(c.req.url).searchParams;
+    const limit = Number(p.get("limit"));
+    const offset = Number(p.get("offset"));
+    const order = LIST_SORTS[p.get("sort") ?? "copies"] ?? "c.copy_count";
+    const excludeImported = p.get("excludeImported") === "true";
     const where = `c.status = 'public'${excludeImported ? " AND c.batch_import_id IS NULL" : ""}`;
 
     const [rows, total] = await c.env.DB.batch([

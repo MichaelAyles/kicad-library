@@ -5,7 +5,14 @@
 
 import { Hono } from "hono";
 import type { AppEnv } from "../env";
-import { edgeCache } from "../middleware";
+import { canonicalUrl, clientIp, edgeCache } from "../middleware";
+import { checkRateLimit } from "../../src/lib/rate-limit";
+
+/**
+ * Searches that miss the edge cache run FTS queries in D1, so they're
+ * limited per IP (cache hits are free and unlimited).
+ */
+const SEARCH_MISS_LIMIT = { maxRequests: 60, windowSeconds: 60 };
 import { toSearchCircuit } from "../db";
 import { listPublicCircuits, searchPublicCircuits } from "../search";
 import { buildSchematicFromSource } from "./circuits";
@@ -25,19 +32,26 @@ const publicRoutes = new Hono<AppEnv>();
 
 publicRoutes.get("/api/search", edgeCache(), async (c) => {
   try {
-    const query = (c.req.query("q") || "").trim();
+    const limited = checkRateLimit(`api:search:${clientIp(c)}`, SEARCH_MISS_LIMIT);
+    if (!limited.success) {
+      return c.json({ error: "Too Many Requests" }, 429, {
+        "Cache-Control": "no-store",
+        "Retry-After": Math.ceil((limited.reset - Date.now()) / 1000).toString(),
+      });
+    }
+
+    // The same normalised parameters the cache key is made of
+    const p = canonicalUrl(c.req.url).searchParams;
+    const query = p.get("q") ?? "";
     const params = {
       query,
-      category: c.req.query("category") || null,
-      tag: c.req.query("tag") || null,
-      license: c.req.query("license") || null,
-      excludeImported: c.req.query("excludeImported") === "true",
-      sort: c.req.query("sort") || "relevance",
-      limit: Math.min(
-        Math.max(parseInt(c.req.query("limit") || "50", 10) || 50, 1),
-        100,
-      ),
-      offset: Math.max(parseInt(c.req.query("offset") || "0", 10) || 0, 0),
+      category: p.get("category"),
+      tag: p.get("tag"),
+      license: p.get("license"),
+      excludeImported: p.get("excludeImported") === "true",
+      sort: p.get("sort") ?? "relevance",
+      limit: Number(p.get("limit")),
+      offset: Number(p.get("offset")),
     };
 
     // Without a query there's no relevance score; "relevance" means popular
