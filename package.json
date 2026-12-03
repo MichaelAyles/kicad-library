@@ -21,30 +21,30 @@
     "cf:deploy": "node scripts/snapshot-d1.mjs --sources && next build && wrangler deploy"
   },
   "dependencies": {
-    "@tailwindcss/typography": "^0.5.19",
-    "@tanstack/react-query": "^5.107.1",
-    "autoprefixer": "^10.4.21",
+    "@tailwindcss/typography": "^0.5.20",
+    "@tanstack/react-query": "^5.108.4",
+    "autoprefixer": "^10.7.1",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "date-fns": "^4.1.0",
-    "hono": "^4.13.18",
+    "date-fns": "^4.4.0",
+    "hono": "^4.13.23",
     "html2canvas": "^1.4.1",
     "lucide-react": "^0.469.0",
     "next": "15.5.29",
     "next-themes": "^0.4.6",
-    "react": "^19.2.9",
-    "react-dom": "^19.2.9",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",
     "rehype-sanitize": "^6.0.0",
     "remark-gfm": "^4.0.1",
-    "tailwind-merge": "^3.5.0",
+    "tailwind-merge": "^3.7.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261116.1",
+    "@cloudflare/workers-types": "^5.20261129.1",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^20",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "better-sqlite3": "^12.8.0",
     "eslint": "^8",
@@ -52,9 +52,9 @@
     "postcss": "^8",
     "puppeteer": "^24.30.0",
     "tailwindcss": "^3.4.1",
-    "tsx": "^4.20.6",
+    "tsx": "^4.23.15",
     "typescript": "^5",
     "vitest": "4.1.12",
-    "wrangler": "^4.162.0"
+    "wrangler": "^4.169.1"
   }
 }
