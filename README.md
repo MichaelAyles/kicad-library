@@ -87,7 +87,7 @@ See [docs/cloudflare-migration.md](docs/cloudflare-migration.md) for the schema,
 
 *S-Expression Processing*: KiCad uses S-expressions for both file storage and clipboard data. The parser handles snippet detection, wrapping snippets into valid .kicad_sch files, metadata extraction (components, nets, bounding box), paper size selection, and hierarchical sheet removal.
 
-*Lazy R2 Cache*: The schematic API route acts as a write-through cache. If a circuit already has a processed schematic in R2, the route 302-redirects to the CDN URL (zero compute). On cache miss, it processes once, uploads to R2, updates the DB, and redirects. The original upload lives in R2 too (`sources/<id>.kicad_sch`), since D1 rows are kept small.
+*Lazy R2 Cache*: The schematic API route acts as a write-through cache. If a circuit already has a processed schematic in R2, the route 302-redirects to the CDN URL (zero compute). On cache miss, it processes once, uploads to R2, updates the DB, and redirects. The original upload lives in a separate, private R2 bucket (`circuitsnips-sources`, `sources/<id>.kicad_sch`), since D1 rows are kept small; it is only served through the worker after an access check. Processed schematics of private and delisted circuits live there too, never in the public bucket.
 
 *Search*: SQLite FTS5 with bm25 weights (tags > title > description), plus substring matching, so partial part numbers still match. Only public circuits are indexed for results.
 

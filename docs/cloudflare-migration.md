@@ -11,7 +11,8 @@ browser ──► www.circuitsnips.com (one Worker: "circuitsnips")
               ├─ static assets: out/ (Next.js static export)   ← most requests, free
               └─ worker/index.ts (Hono), for /api/* and asset misses
                    ├─ D1  "circuitsnips"   (binding DB)
-                   ├─ R2  "circuitsnips"   (binding SCHEMATICS_BUCKET, public via R2_PUBLIC_URL)
+                   ├─ R2  "circuitsnips"          (binding SCHEMATICS_BUCKET, public via R2_PUBLIC_URL)
+                   ├─ R2  "circuitsnips-sources"  (binding SOURCES_BUCKET, private, no public access)
                    └─ WorkOS User Management API (sign-in code exchange, user admin)
 ```
 
@@ -33,20 +34,43 @@ browser ──► www.circuitsnips.com (one Worker: "circuitsnips")
   - The worker only does cheap checks (`src/lib/schematic-check.ts`: size,
     balanced parens, header), so it stays well inside the Workers Free CPU
     budget.
-  - It stores the original at `sources/<id>.kicad_sch` and the KiCanvas-ready
-    file at `schematics/<id>.kicad_sch`.
+  - It stores the original at `sources/<id>.kicad_sch` in the private
+    bucket, and the KiCanvas-ready file at `schematics/<id>.kicad_sch`: in
+    the public bucket for public circuits, in the private one otherwise.
   - Thumbnails arrive as PNG files in multipart form data. There is no
     base64 decoding in the worker.
+- **Two buckets.** The public bucket `circuitsnips` (r2.dev) only ever holds
+  thumbnails and the processed schematics of *public* circuits. The private
+  bucket `circuitsnips-sources` holds every original upload plus the
+  processed schematics of private and delisted circuits; the worker serves
+  those only after the circuit's access check, and never edge-caches them.
+  - `schematic_r2_url` is NULL unless the circuit is public.
+  - Making a circuit private or delisted (owner edit or admin status change)
+    moves `schematics/<id>.kicad_sch` from the public bucket to the private
+    one and purges the edge-cached `/api/schematic/<slug>.kicad_sch`
+    redirect. Making it public again moves it back (or rebuilds it from the
+    source).
+  - The Cache API purge only reaches the data centre that handled the
+    change. Elsewhere a cached 302 may live on for up to its `max-age`, but it
+    points at the deleted public object, so it reveals nothing. Objects
+    cached by r2.dev itself can't be purged from the worker; they expire on
+    their own.
+- **Request limits.** JSON bodies are capped while streaming (64 KB by
+  default; 3 MB for uploads, 12 MB for thumbnails, 32 MB for the admin batch
+  import): oversized bodies get 413 whatever `Content-Length` says. Search
+  queries are cut to 200 characters, cache keys are normalised (unknown
+  parameters dropped, `limit` clamped), and searches that miss the edge cache
+  are limited to 60 a minute per IP.
 - **Supabase is gone.** No supabase-js, no `NEXT_PUBLIC_*` build variables,
   and no Supabase scripts are left.
 
-## Schema (`migrations/0001_initial.sql`)
+## Schema (`migrations/0001_initial.sql`, `0002_revoke_sessions.sql`)
 
 | Table | Notes |
 |---|---|
 | `profiles` | Same uuids as Supabase. Username is 3–30 characters of `[A-Za-z0-9_-]` and unique. |
 | `users_auth` | Replaces `auth.users`. Columns: `workos_user_id` (unique), lowercased `email`, `email_verified`, `role` (`user`/`admin`). |
-| `sessions` | Columns: `id_hash` (SHA-256 of the cookie token), `user_id`, `workos_session_id`, `expires_at`. |
+| `sessions` | Columns: `id_hash` (SHA-256 of the cookie token), `user_id`, `workos_session_id`, `expires_at`. Triggers in `migrations/0002_revoke_sessions.sql` delete a user's sessions when their `users_auth.role` changes or their `users_auth` row is deleted. |
 | `circuits` | `status` is `public`, `private` or `delisted`; it replaces `is_public`. `tags` holds a JSON array. `paper_size` is the size used for the processed file. There is no `raw_sexpr` column (see R2 below). |
 | `favorites`, `circuit_comments`, `comment_likes`, `circuit_flags`, `thumbnail_history`, `import_batches` | Ports of the Supabase tables. |
 | `circuits_fts` | FTS5 over title, tags and description (`porter unicode61 remove_diacritics 2`), kept in step by triggers. Delisted circuits are not indexed. |
@@ -79,7 +103,10 @@ That is 4,291 circuits, the original scraped batch. A delisted circuit:
   snapshot;
 - returns **410 Gone** on `/circuit/<slug>`, `/api/circuits/by-slug/<slug>`
   and `/api/schematic/<slug>.kicad_sch`;
-- can't be favourited, commented on or copied.
+- can't be favourited, commented on or copied;
+- has no processed schematic in the public bucket (see the runbook's
+  `delete-delisted-schematics.ts` step for the circuits imported from
+  Supabase).
 
 Admins can change a circuit's status:
 
@@ -112,11 +139,20 @@ Owners can't undo a delisting: the edit form's visibility toggle keeps
       - otherwise a new profile. Its id is the `external_id` or a
         deterministic id derived from the WorkOS user id, and its username
         follows the old `ensure_profile` rules.
-   4. creates a session and redirects to `returnTo` (same-origin paths only).
+   4. deletes the session named by any session cookie the browser already
+      sent, then creates a new session and redirects to `returnTo`
+      (same-origin paths only).
+   - New usernames never take a reserved name (`admin`, `api`, `support`,
+     `importer`, anything starting with `circuitsnips`, and so on: see
+     `RESERVED_USERNAMES` in `worker/identity.ts`), and a user can't rename
+     themselves to one.
 5. The session cookie is `__Host-cs_session`: 32 random bytes,
    `HttpOnly; Secure; SameSite=Lax; Path=/`, 30 days.
    - Only its SHA-256 is stored in D1.
    - It slides: `/api/me` extends it at most once a day.
+   - Changing a user's role (`UPDATE users_auth SET role = ...`) signs them
+     out everywhere. Deleting the account does too (the sessions cascade
+     with the profile).
 6. `GET /api/me` returns `{ user: { id, email, username, avatarUrl, isAdmin } | null }`.
    `isAdmin` comes from `users_auth.role`.
 7. `POST /api/auth/logout` deletes the session row, clears the cookie and
@@ -139,11 +175,12 @@ Owners can't undo a delisting: the edit form's visibility toggle keeps
 | Worker secret | `WORKOS_API_KEY` | WorkOS production API key (`sk_live_...`) |
 | Worker secret | `WORKOS_CLIENT_ID` | WorkOS production client id (`client_...`) |
 | Worker secret | `ADMIN_API_KEY` | Long random string, for admin scripts (unchanged) |
-| Worker secret (optional) | `BOT_USER_ID` | Profile id that owns batch imports (unchanged) |
+| Worker secret | `BOT_USER_ID` | Profile id (uuid) of the importer bot that owns batch imports. Required for `/api/admin/batch-import` and `/api/admin/importer-circuits` (503 without it); the profile must exist. It is no longer looked up by username. |
 | Worker secret (optional) | `GITHUB_DEPLOY_TOKEN` | Fine-grained token, *Actions: Read and write* (unchanged) |
 | Worker var (optional) | `WORKOS_REDIRECT_URI` | Only if the callback isn't `<origin>/api/auth/callback` |
 | Worker var | `R2_PUBLIC_URL` | Already in `wrangler.jsonc` |
-| GitHub secret | `CLOUDFLARE_API_TOKEN` | Workers Scripts: Edit, D1: Read, Workers Routes: Edit (zone) |
+| Worker binding | `SOURCES_BUCKET` | Private R2 bucket `circuitsnips-sources`, already in `wrangler.jsonc` |
+| GitHub secret | `CLOUDFLARE_API_TOKEN` | Workers Scripts: Edit, D1: Read, Workers R2 Storage: Read (the snapshot reads sources from the private bucket), Workers Routes: Edit (zone) |
 | GitHub secret | `CLOUDFLARE_ACCOUNT_ID` | Unchanged |
 
 Settings to remove: the worker secrets `SUPABASE_ANON_KEY`,
@@ -213,7 +250,8 @@ It writes the following to `<out dir>`:
   `comment_count` and `likes_count`. The insert triggers would otherwise
   count them twice. `view_count` and `copy_count` are kept from the export.
 - **`sources/<id>.kicad_sch`.** The kept sources, for non-delisted circuits
-  only.
+  only. `upload-sources.sh` puts them in the private bucket
+  `circuitsnips-sources`.
 - **`apply.sh` and `upload-sources.sh`.** Run them from the repo root.
   - They default to `--remote`.
   - `--local [--persist-to <dir>]` rehearses against local D1 instead.
@@ -222,6 +260,9 @@ It writes the following to `<out dir>`:
   - public, private and delisted counts (expect 4,291 delisted);
   - `circuitsWithoutSource`: public or private circuits with no kept source,
     which can't be copied, downloaded or rebuilt;
+  - `delistedIds` and `privateIds`: the circuits whose processed schematics
+    must leave the public bucket (`delete-delisted-schematics.ts --report`).
+    The generator already writes `schematic_r2_url` as NULL for them;
   - warnings (ids only).
 
 What the generator does with each field:
@@ -233,6 +274,7 @@ What the generator does with each field:
 | timestamps | ISO-8601 UTC |
 | booleans | `0` or `1` |
 | `raw_sexpr`, `file_path`, `search_vector` | dropped |
+| `schematic_r2_url` | kept for public circuits, NULL otherwise |
 | `users_auth.email_verified` | `email_confirmed_at` is set |
 | `users_auth.role` | `app_metadata.role === 'admin'` |
 | `paper_size` (circuits with a kept source) | `sheet_size`, else detected from the source |
@@ -243,6 +285,7 @@ What the generator does with each field:
 npx wrangler d1 migrations apply circuitsnips --local --persist-to /tmp/rehearsal
 <out dir>/apply.sh --local --persist-to /tmp/rehearsal
 <out dir>/upload-sources.sh --local --persist-to /tmp/rehearsal
+npx tsx scripts/migrate/delete-delisted-schematics.ts --local --persist-to /tmp/rehearsal   # dry run
 node scripts/snapshot-d1.mjs --local --persist-to /tmp/rehearsal --sources
 npm run build && npx wrangler dev --local --persist-to /tmp/rehearsal
 ```
@@ -256,11 +299,15 @@ WORKOS_API_KEY=... npm run migrate:workos -- --users <export dir>/auth_users.jso
 
 For each user, it:
 
+- skips the importer bot (`BOT_USER_ID`, any `--skip-id`, the profile named
+  `circuitsnips-importer` in `profiles.json` next to the users file or
+  `--profiles`, and users with no identities and no password hash);
 - skips the user if a WorkOS user already has `external_id` = their Supabase
   id;
-- if a WorkOS user has the same email but no `external_id`, sets ours on it;
-  if it has a different `external_id`, reports a conflict and leaves it
-  alone;
+- if a WorkOS user has the same email but no `external_id`, sets ours on it,
+  but only when the WorkOS user's `email_verified` and the Supabase
+  `email_confirmed_at` are both set; otherwise, or if it has a different
+  `external_id`, it reports a conflict and leaves it alone;
 - otherwise creates the user with the email, `email_verified`,
   first and last name (from `user_metadata.full_name` or `name`) and
   `external_id`;
@@ -290,7 +337,9 @@ npm run seed:import -- --part <folder>|--all [--execute] [--preview <dir>] [--lo
 ```
 
 It needs the `circuitsnips-importer` profile, or a `SEED_OWNER` profile, to
-exist.
+exist. (Users can't take that name: it is reserved.) Originals go to the
+private bucket (`R2_SOURCES_BUCKET_NAME`, default `circuitsnips-sources`);
+processed schematics of non-public parts go there too.
 
 I chose the wrangler CLI over an admin API endpoint, for two reasons. It
 needs no new endpoint or bulk-upload path in the worker, which also keeps
@@ -306,8 +355,8 @@ The importer behaves as follows:
 - **Never moves.** The slug is never changed, and `batch_import_id` stays
   NULL.
 
-It needs a logged-in wrangler, or `CLOUDFLARE_API_TOKEN` (D1: Edit, R2:
-Edit) plus `CLOUDFLARE_ACCOUNT_ID`. It uses `sharp`, which is installed with
+It needs a logged-in wrangler, or `CLOUDFLARE_API_TOKEN` (D1: Edit, Workers
+R2 Storage: Edit) plus `CLOUDFLARE_ACCOUNT_ID`. It uses `sharp`, which is installed with
 Next.js.
 
 ## Cutover runbook
@@ -317,7 +366,19 @@ Before the day:
 - [ ] Create the WorkOS production environment settings above, and set the
       worker secrets `WORKOS_API_KEY` and `WORKOS_CLIENT_ID` (they are unused
       until the new worker deploys).
-- [ ] Update the `CLOUDFLARE_API_TOKEN` permissions (add **D1: Read**).
+- [ ] Create the private bucket, and do **not** enable r2.dev or a custom
+      domain on it:
+
+      ```
+      npx wrangler r2 bucket create circuitsnips-sources
+      ```
+
+- [ ] Update the `CLOUDFLARE_API_TOKEN` permissions (add **D1: Read** and
+      **Workers R2 Storage: Read**).
+- [ ] Set the `BOT_USER_ID` worker secret to the importer profile's uuid.
+- [ ] For the operator running the import: a token or wrangler login with
+      D1: Edit and Workers R2 Storage: Edit (for `upload-sources.sh` and
+      `delete-delisted-schematics.ts`).
 - [ ] Rehearse the whole import against local D1 with a fresh export.
 
 On the day:
@@ -337,7 +398,22 @@ On the day:
    ```
 
 5. **Import the data:** `<out dir>/apply.sh`, then
-   `<out dir>/upload-sources.sh`. Both use `--remote` by default.
+   `<out dir>/upload-sources.sh` (into the private bucket). Both use
+   `--remote` by default.
+5a. **Take non-public schematics out of the public bucket.** Back up the
+   bucket's `schematics/` first, then dry-run and execute. Delisted
+   circuits' processed schematics are deleted; private circuits' are moved
+   to `circuitsnips-sources`; `schematic_r2_url` is cleared on every
+   non-public circuit.
+
+   ```
+   npx tsx scripts/migrate/delete-delisted-schematics.ts --report <out dir>/report.json --keys-out /tmp/delisted-keys.txt
+   npx tsx scripts/migrate/delete-delisted-schematics.ts --report <out dir>/report.json --execute
+   ```
+
+   Without `--report` it reads the ids from D1. It exits 1 if anything
+   failed; re-run it until it doesn't (a re-run skips what's already done).
+   Thumbnails are left alone.
 6. **Spot-check D1:**
 
    ```
@@ -358,7 +434,8 @@ On the day:
    - [ ] upload;
    - [ ] a comment;
    - [ ] the admin page;
-   - [ ] a delisted slug returns 410.
+   - [ ] a delisted slug returns 410, and
+         `<R2_PUBLIC_URL>/schematics/<its id>.kicad_sch` returns 404.
 10. **Remove the old settings** (listed above). Keep the Supabase project
     paused, not deleted, for at least 30 days.
 
@@ -406,11 +483,10 @@ Data model:
    (`status === 'public'`) for the browser.
 2. **Original uploads (`raw_sexpr`) live in R2 at `sources/<id>.kicad_sch`,
    not in D1.** D1 caps statements at 100 KB and rows are kept small.
-   - The bucket is public through r2.dev, so a *private* circuit's source is
-     only as private as its unguessable uuid.
-   - The worker only serves sources through `/api/circuits/:id/source` after
+   - They are in the private bucket `circuitsnips-sources`, which has no
+     public access.
+   - The worker only serves them through `/api/circuits/:id/source` after
      an access check.
-   - Moving sources to a second, private bucket would close this gap.
 3. **Only the 71 kept sources are migrated.** Non-delisted circuits without
    a source (listed in `report.json`) can still be viewed from their
    processed schematic in R2, but can't be copied or downloaded from the
